@@ -81,7 +81,7 @@ class EngineBinderProvider : ContentProvider() {
         const val ALIVE_FILE = "engine-alive"
         const val PID_FILE = "engine-daemon.pid"
         const val IPC_DIR = "ipc"
-        private const val ALIVE_MAX_AGE_MS = 12_000L
+        private const val ALIVE_MAX_AGE_MS = 25_000L
 
         private val clientToken = Binder()
         private val listeners = CopyOnWriteArraySet<() -> Unit>()

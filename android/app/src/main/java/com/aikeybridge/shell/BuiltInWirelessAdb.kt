@@ -89,6 +89,7 @@ object BuiltInWirelessAdb {
     const val ACTION_STOP_PAIRING = "com.aikeybridge.action.STOP_PAIRING"
     const val ACTION_ANCHOR_ADB_WIFI = "com.aikeybridge.action.ANCHOR_ADB_WIFI"
     const val ACTION_LOCK_DEV_MODE = "com.aikeybridge.action.LOCK_DEV_MODE"
+    const val ACTION_HEAL_ASSISTANT = "com.aikeybridge.action.HEAL_ASSISTANT"
     const val KEY_PAIRING_CODE_TEXT = "pairing_code"
 
     private const val SERVICE_TYPE_TLS_PAIRING = "_adb-tls-pairing._tcp"
@@ -998,6 +999,10 @@ class WirelessAdbPairingReceiver : BroadcastReceiver() {
             }
             BuiltInWirelessAdb.ACTION_LOCK_DEV_MODE -> {
                 com.aikeybridge.data.PermissionsReader.lockDeveloperModeFromApp(context)
+            }
+            BuiltInWirelessAdb.ACTION_HEAL_ASSISTANT -> {
+                val targetId = intent.getStringExtra("target_id") ?: "gemini"
+                com.aikeybridge.data.PermissionsReader.applyAssistantSecureSettingsFromApp(context, targetId)
             }
             BuiltInWirelessAdb.ACTION_REPLY_PAIRING_CODE -> {
                 val results = RemoteInput.getResultsFromIntent(intent)

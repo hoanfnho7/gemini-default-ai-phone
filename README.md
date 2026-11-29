@@ -29,6 +29,14 @@ App Android mã nguồn mở thay trợ lý gốc của ROM (Tiểu V / Jovi tr�
 
 > Android 11+ · không root · không Trợ năng · không quảng cáo · không thu thập dữ liệu. Đã kiểm chứng trực tiếp trên **vivo X300 Pro (`V2502DA`, OriginOS)**.
 
+> [!NOTE]
+> **Bản fork cá nhân từ dự án gốc [`pdong15dth/gemini-default-ai-phone`](https://github.com/pdong15dth/gemini-default-ai-phone).** Toàn bộ kiến trúc cốt lõi, giao diện và tài liệu bên dưới là công sức của tác giả gốc **[@pdong15dth](https://github.com/pdong15dth)** — repo này giữ nguyên toàn bộ nội dung gốc và chỉ bổ sung một số tối ưu độ ổn định cho **iQOO / Vivo chạy OriginOS 6 (Android 16) có cài Shizuku** (đã kiểm chứng thực tế trên **iQOO Neo 11 `V2520A`, OriginOS 6**):
+>
+> - **Watchdog giữ trợ lý Google 2 tầng (vượt `HasShellAppProc=true`)**: `akb-engine.sh` định kỳ kiểm tra (chỉ đọc) `android.app.role.ASSISTANT`, `Settings.Secure` và `deviceidle whitelist`. Chỉ khi OriginOS 6 tự reset về Tiểu V mới tự khôi phục bằng `cmd role add-role-holder` kết hợp broadcast `ACTION_HEAL_ASSISTANT` để UID của app ghi `Settings.Secure` qua `WRITE_SECURE_SETTINGS` (xuyên qua `SettingsProvider.shouldBlockShell()` ngay cả khi `shizuku_server` đang chạy).
+> - **Tự cứu Circle to Search (`GOOGLE_CTS`) & Gemini sau khi dọn đa nhiệm**: bổ sung vòng kiểm tra focus + tự vá trợ lý + gọi lại cho `GOOGLE_CTS` (`LensientActivity`) và `GEMINI_SCREEN` khi trình dọn đa nhiệm của Vivo (`cleaner`) vừa tắt tiến trình `com.google.android.googlequicksearchbox:interactor`.
+> - **Chống daemon tự thoát & tiết kiệm pin nền**: chuyển `PID_FILE` và cờ trạng thái vào `/data/local/tmp/` để không bị ảnh hưởng bởi FUSE `/sdcard`; dùng **adaptive sleep** (`0.1s` khi có IPC, `2s` lúc màn hình sáng, `10s` và dãn watchdog lên 5 phút khi tắt màn hình, tự kiểm tra lại ngay khi bật màn hình).
+> - **Vá các lỗi nhỏ**: kiểm tra đủ cả `assistant` và `voice_interaction_service` (`&&`), ghi đủ khóa `assistant` và tự vá tức thì trong `LaunchActivity`, chặn vòng lặp khi `logcat` trả rỗng, tự cấp `SYSTEM_ALERT_WINDOW` cho app và dừng script sạch khi khôi phục mặc định.
+
 ## Mục lục
 
 - [Chức năng](#chuc-nang)

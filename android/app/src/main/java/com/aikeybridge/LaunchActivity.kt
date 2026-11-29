@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import com.aikeybridge.data.ActionMode
 import com.aikeybridge.data.ConfigSource
+import com.aikeybridge.data.PermissionsReader
 import com.aikeybridge.diagnostics.Attempt
 import com.aikeybridge.diagnostics.AttemptLog
 import com.aikeybridge.diagnostics.Diagnostics
@@ -40,6 +41,7 @@ class LaunchActivity : Activity() {
             val startedAt = SystemClock.elapsedRealtime()
             val (outcome, flowName) = when (mode) {
                 ActionMode.GOOGLE_CTS -> {
+                    PermissionsReader.applyAssistantSecureSettingsFromApp(this, "google_cts")
                     val cts = AssistOverlay.launchCircleToSearch(this)
                     val res = if (cts.ok) cts else AssistOverlay.launch(this)
                     res to "Google · Circle to Search"
@@ -49,11 +51,14 @@ class LaunchActivity : Activity() {
                     appRes to "Google"
                 }
                 ActionMode.GEMINI_SCREEN -> {
+                    PermissionsReader.applyAssistantSecureSettingsFromApp(this, "gemini")
                     val assist = AssistOverlay.launch(this)
                     val res = if (assist.ok || config == null) assist else AssistantLauncher.launch(this, config.target)
                     res to "Gemini · Hỏi màn hình"
                 }
                 ActionMode.GEMINI_VOICE, ActionMode.DEFAULT -> {
+                    val targetId = config?.target?.id ?: "gemini"
+                    PermissionsReader.applyAssistantSecureSettingsFromApp(this, targetId)
                     if (config == null) {
                         val assist = AssistOverlay.launch(this)
                         assist to "Gemini"

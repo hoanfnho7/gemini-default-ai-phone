@@ -1049,6 +1049,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             Diagnostics.info("restore", "Bắt đầu khôi phục mặc định.")
+            shell.exec(WatchScript.stopCommand())
+            _script.update { it.copy(running = false, pid = "") }
 
             val report: ProvisionReport =
                 Provisioner(shell, active.provisioning, active.restore).runRestore { step, phase, detail ->

@@ -335,7 +335,7 @@ object PermissionsReader {
         val resolver = context.contentResolver
         val assistant = Settings.Secure.getString(resolver, "assistant").orEmpty()
         val voice = Settings.Secure.getString(resolver, "voice_interaction_service").orEmpty()
-        return assistant.startsWith(GOOGLE_PACKAGE) || voice.startsWith(GOOGLE_PACKAGE)
+        return assistant.startsWith(GOOGLE_PACKAGE) && voice.startsWith(GOOGLE_PACKAGE)
     }
 
     fun accessibilityEnabled(context: Context): Boolean {
@@ -427,20 +427,29 @@ object PermissionsReader {
 
     /**
      * Ghi trực tiếp các khóa `Settings.Secure` của trợ lý từ UID ứng dụng khi đã có `WRITE_SECURE_SETTINGS`,
-     * đảm bảo bước `voice_interaction` và `screen_context` luôn đạt ngay cả khi `shizuku_server` đang chạy.
+     * vượt qua `SettingsProvider.shouldBlockShell()` trên Vivo OriginOS ngay cả khi `shizuku_server` đang chạy.
+     * Chỉ ghi những khóa đã bị lệch để không làm hệ thống khởi động lại dịch vụ Google khi mọi thứ đang đúng.
      */
     fun applyAssistantSecureSettingsFromApp(context: Context, targetId: String = "gemini"): Boolean = runCatching {
         if (!hasWriteSecureSettings(context)) return false
         val resolver = context.contentResolver
         if (targetId == "gemini" || targetId == "google_cts") {
-            Settings.Secure.putString(
-                resolver,
-                "voice_interaction_service",
-                "$GOOGLE_PACKAGE/com.google.android.voiceinteraction.GsaVoiceInteractionService",
-            )
-            Settings.Secure.putInt(resolver, "assist_structure_enabled", 1)
-            Settings.Secure.putInt(resolver, "assist_screenshot_enabled", 1)
-            Settings.Secure.putInt(resolver, "visual_query_accessibility_detection_enabled", 1)
+            val expectedComponent = "$GOOGLE_PACKAGE/com.google.android.voiceinteraction.GsaVoiceInteractionService"
+            if (Settings.Secure.getString(resolver, "assistant") != expectedComponent) {
+                Settings.Secure.putString(resolver, "assistant", expectedComponent)
+            }
+            if (Settings.Secure.getString(resolver, "voice_interaction_service") != expectedComponent) {
+                Settings.Secure.putString(resolver, "voice_interaction_service", expectedComponent)
+            }
+            if (Settings.Secure.getString(resolver, "assist_structure_enabled") != "1") {
+                Settings.Secure.putInt(resolver, "assist_structure_enabled", 1)
+            }
+            if (Settings.Secure.getString(resolver, "assist_screenshot_enabled") != "1") {
+                Settings.Secure.putInt(resolver, "assist_screenshot_enabled", 1)
+            }
+            if (Settings.Secure.getString(resolver, "visual_query_accessibility_detection_enabled") != "1") {
+                Settings.Secure.putInt(resolver, "visual_query_accessibility_detection_enabled", 1)
+            }
         }
         true
     }.getOrDefault(false)

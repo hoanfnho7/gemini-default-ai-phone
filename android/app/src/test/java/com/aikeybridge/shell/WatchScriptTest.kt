@@ -241,4 +241,35 @@ class WatchScriptTest {
         assertFalse(watchScript.contains("com.aikeybridge.action.ANCHOR_ADB_WIFI"))
         assertFalse(watchScript.contains("settings put global adb_wifi_enabled 1"))
     }
+
+    @Test
+    fun watchdogHealsAssistantViaDualTierAndAvoidsFuseSuicide() {
+        val daemon = EngineDaemonMain.engineScriptContent("/storage/emulated/0/Android/data/com.aikeybridge/files")
+        // PID & enabled state nằm trên /data/local/tmp để không bị FUSE hiccup làm daemon tự thoát.
+        assertTrue(daemon.contains("PID_FILE='/data/local/tmp/akb-engine.pid'"))
+        assertTrue(daemon.contains("TMP_ENABLED='/data/local/tmp/akb-script-enabled'"))
+        assertTrue(daemon.contains("if [ -n \"\$cur_pid\" ] && [ \"\$cur_pid\" != \"\$MY_PID\" ]; then break; fi"))
+        // Adaptive sleep: rảnh lúc sáng màn hình sleep 2, tắt màn hình sleep 10 & dãn watchdog 5 phút.
+        assertTrue(daemon.contains("sleep 2"))
+        assertTrue(daemon.contains("sleep 10"))
+        assertTrue(daemon.contains("mWakefulness=Awake"))
+        assertTrue(daemon.contains("heal_lim=3000"))
+        // Watchdog 2 tầng: cmd role + settings put + broadcast ACTION_HEAL_ASSISTANT vượt shouldBlockShell.
+        assertTrue(daemon.contains("cmd role get-role-holders android.app.role.ASSISTANT"))
+        assertTrue(daemon.contains("cmd role add-role-holder android.app.role.ASSISTANT"))
+        assertTrue(daemon.contains(BuiltInWirelessAdb.ACTION_HEAL_ASSISTANT))
+
+        val ctsScript = WatchScript.content(
+            watch = watch,
+            keyevent = 219,
+            eventLog = log,
+            voiceAction = ActionMode.GOOGLE_CTS,
+            buttonAction = ActionMode.GOOGLE_CTS,
+        )
+        assertTrue(ctsScript.contains("[ -z \"\$line\" ] && { sleep 1; continue; }"))
+        assertTrue(ctsScript.contains("heal_assist"))
+        assertTrue(ctsScript.contains("mCurrentFocus=.*(Omnient|FloatyActivity|googlequicksearchbox)"))
+        assertTrue(ctsScript.contains("am force-stop com.google.android.googlequicksearchbox"))
+        assertTrue(WatchScript.stopCommand().contains(WatchScript.TMP_ENABLED_PATH))
+    }
 }

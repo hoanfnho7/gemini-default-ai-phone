@@ -36,6 +36,14 @@ object WatchScript {
         val voiceTapMic = mic != null && (voiceAction == ActionMode.DEFAULT || voiceAction == ActionMode.GEMINI_VOICE)
         val buttonTapMic = mic != null && (buttonAction == ActionMode.DEFAULT || buttonAction == ActionMode.GEMINI_VOICE)
         val activeMic = mic?.takeIf { voiceTapMic || buttonTapMic }
+        val voiceOverlayGuard = !voiceTapMic && (
+            voiceAction == ActionMode.GOOGLE_CTS ||
+                (voiceAction == ActionMode.GEMINI_SCREEN && mic?.owner != null)
+            )
+        val buttonOverlayGuard = !buttonTapMic && (
+            buttonAction == ActionMode.GOOGLE_CTS ||
+                (buttonAction == ActionMode.GEMINI_SCREEN && mic?.owner != null)
+            )
         val voiceCmd = launchCommandFor(voiceAction, keyevent)
         val buttonCmd = launchCommandFor(buttonAction, keyevent)
         val defaultKeyeventCmd = "input keyevent $keyevent"
@@ -51,9 +59,11 @@ object WatchScript {
             appendLine("# Tuyệt đối không tự ý bật adb_wifi_enabled=1 để tránh bung popup Gỡ lỗi không dây liên tục.")
             appendLine("ps -A -o PID,ARGS 2>/dev/null | grep -E '[a]kb_engine|[c]om\\.aikeybridge:shell|[c]om\\.android\\.commands\\.content\\.Content' | while read p r; do kill -9 \$p 2>/dev/null; done")
             appendLine("pm grant com.aikeybridge android.permission.WRITE_SECURE_SETTINGS 2>/dev/null")
+            appendLine("cmd appops set com.aikeybridge SYSTEM_ALERT_WINDOW allow 2>/dev/null")
             appendLine("LOG='$eventLog'")
             appendLine("DIR=\"\${LOG%/*}\"")
             appendLine("echo 1 > \"\$DIR/$ENABLED_FILE\" 2>/dev/null")
+            appendLine("echo 1 > '$TMP_ENABLED_PATH' 2>/dev/null")
             val extDir = eventLog.substringBeforeLast('/', "/sdcard/Android/data/com.aikeybridge/files")
             val engineB64 = Base64.getEncoder().encodeToString(
                 EngineDaemonMain.engineScriptContent(extDir).toByteArray(Charsets.UTF_8),
@@ -65,6 +75,31 @@ object WatchScript {
             appendLine("else")
             appendLine("  rm -f ${EngineDaemonMain.PATH}.tmp 2>/dev/null")
             appendLine("fi")
+            appendLine("# Tự phục hồi vai trò trợ lý mặc định khi lớp phủ không lên (xuyên qua shouldBlockShell trên OriginOS).")
+            appendLine("GPKG='com.google.android.googlequicksearchbox'")
+            appendLine("GSVC=\"\$GPKG/com.google.android.voiceinteraction.GsaVoiceInteractionService\"")
+            appendLine("heal_assist() {")
+            appendLine("  role=\$(timeout 2 cmd role get-role-holders android.app.role.ASSISTANT 2>/dev/null)")
+            appendLine("  if [ \"\${role#*\"\$GPKG\"}\" = \"\$role\" ]; then")
+            appendLine("    timeout 2 cmd role add-role-holder android.app.role.ASSISTANT \"\$GPKG\" >/dev/null 2>&1")
+            appendLine("  fi")
+            appendLine("  a=\$(timeout 2 settings get secure assistant 2>/dev/null)")
+            appendLine("  v=\$(timeout 2 settings get secure voice_interaction_service 2>/dev/null)")
+            appendLine("  s1=\$(timeout 2 settings get secure assist_structure_enabled 2>/dev/null)")
+            appendLine("  s2=\$(timeout 2 settings get secure assist_screenshot_enabled 2>/dev/null)")
+            appendLine("  if [ \"\$a\" != \"\$GSVC\" ] || [ \"\$v\" != \"\$GSVC\" ] || [ \"\$s1\" = \"0\" ] || [ \"\$s2\" = \"0\" ]; then")
+            appendLine("    timeout 2 settings put secure assistant \"\$GSVC\" 2>/dev/null")
+            appendLine("    timeout 2 settings put secure voice_interaction_service \"\$GSVC\" 2>/dev/null")
+            appendLine("    timeout 2 settings put secure assist_structure_enabled 1 2>/dev/null")
+            appendLine("    timeout 2 settings put secure assist_screenshot_enabled 1 2>/dev/null")
+            appendLine("    timeout 2 settings put secure visual_query_accessibility_detection_enabled 1 2>/dev/null")
+            appendLine("    a2=\$(timeout 2 settings get secure assistant 2>/dev/null)")
+            appendLine("    v2=\$(timeout 2 settings get secure voice_interaction_service 2>/dev/null)")
+            appendLine("    if [ \"\$a2\" != \"\$GSVC\" ] || [ \"\$v2\" != \"\$GSVC\" ]; then")
+            appendLine("      timeout 2 cmd activity broadcast -n com.aikeybridge/.shell.WirelessAdbPairingReceiver -a ${BuiltInWirelessAdb.ACTION_HEAL_ASSISTANT} --receiver-include-background >/dev/null 2>&1")
+            appendLine("    fi")
+            appendLine("  fi")
+            appendLine("}")
             appendLine("# Chẩn đoán đọc được cả khi Shizuku đã chết: trạng thái lúc khởi động + nhịp còn sống mỗi ${ALIVE_INTERVAL_S}s.")
             appendLine(
                 "{ echo \"start \$(date '+%F %T') pid=\$\$ ppid=\$PPID uid=\$(id -u) ctx=\$(cat /proc/self/attr/current 2>/dev/null)\"; " +
@@ -90,6 +125,7 @@ object WatchScript {
             appendLine("while true; do")
             appendLine("  logcat -b events -c")
             appendLine("  line=\$(logcat -b events -e '$pattern' -m 1)")
+            appendLine("  [ -z \"\$line\" ] && { sleep 1; continue; }")
             appendLine("  case \"\$line\" in")
             appendLine("    # Cửa sổ trợ lý gốc tự đóng cũng sinh dòng có tên nó: bỏ qua, không mở trợ lý ngoài ý muốn.")
             appendLine("    *\"Focus leaving\"*) continue ;;")
@@ -150,18 +186,58 @@ object WatchScript {
                 appendLine("$indent      fi")
                 appendLine("$indent      break")
                 appendLine("$indent    fi")
+                appendLine("$indent    [ \$i -eq 6 ] && heal_assist")
                 appendLine("$indent    # Dọn đa nhiệm giết cả dịch vụ trợ lý của Google; phím đầu tới lúc nó đang chạy lại thì bị bỏ qua.")
                 appendLine("$indent    [ \$i -eq $MIC_RESEND_AT ] && timeout 2 input keyevent $keyevent && echo \"\$(date +%T) gửi lại phím $keyevent\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
                 if (activeMic.owner != null) {
+                    appendLine("$indent    [ \$i -eq 13 ] && heal_assist")
                     appendLine("$indent    # App trợ lý có lúc kẹt, từ chối mọi lời gọi (\"Invocation source … is not enabled\") tới khi khởi động lại.")
                     appendLine(
-                        "$indent    [ \$i -eq 14 ] && timeout 3 am force-stop ${activeMic.owner} && sleep 1 && timeout 2 input keyevent $keyevent && " +
+                        "$indent    [ \$i -eq $MIC_RESET_AT ] && timeout 3 am force-stop ${activeMic.owner} && sleep 1 && timeout 2 input keyevent $keyevent && " +
                             "echo \"\$(date +%T) khởi động lại ${activeMic.owner}, gửi lại phím\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null",
                     )
                 }
                 appendLine("$indent    sleep 0.2; i=\$((i + 1))")
                 appendLine("$indent  done")
                 if (onlyKind != null) {
+                    appendLine("  fi")
+                }
+            }
+            if (voiceOverlayGuard || buttonOverlayGuard) {
+                val guardKind = when {
+                    voiceOverlayGuard && !buttonOverlayGuard -> "voice"
+                    !voiceOverlayGuard && buttonOverlayGuard -> "button"
+                    else -> null
+                }
+                val indent = if (guardKind != null) "  " else ""
+                if (guardKind != null) {
+                    appendLine("  if [ \"\$kind\" = \"$guardKind\" ]; then")
+                }
+                val retryCmd = when {
+                    guardKind == "voice" -> voiceCmd
+                    guardKind == "button" -> buttonCmd
+                    voiceCmd == buttonCmd -> voiceCmd
+                    else -> "if [ \"\$kind\" = \"voice\" ]; then $voiceCmd; else $buttonCmd; fi"
+                }
+                val overlayFocus = "timeout 2 dumpsys window displays 2>/dev/null | grep -qE 'mCurrentFocus=.*(Omnient|FloatyActivity|googlequicksearchbox)'"
+                appendLine("$indent  # Xác nhận lớp phủ Google / Circle to Search đã hiện; nếu Vivo cleaner vừa giết :interactor thì tự vá & gọi lại.")
+                appendLine("$indent  j=0")
+                appendLine("$indent  while [ \$j -lt 18 ]; do")
+                appendLine("$indent    if $overlayFocus; then break; fi")
+                appendLine("$indent    if [ \$j -eq 6 ]; then")
+                appendLine("$indent      heal_assist")
+                appendLine("$indent      $retryCmd")
+                appendLine("$indent      echo \"\$(date +%T) \$kind · gọi lại sau khi kiểm tra trợ lý\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
+                appendLine("$indent    fi")
+                appendLine("$indent    if [ \$j -eq 12 ]; then")
+                appendLine("$indent      heal_assist")
+                appendLine("$indent      timeout 3 am force-stop com.google.android.googlequicksearchbox && sleep 1")
+                appendLine("$indent      $retryCmd")
+                appendLine("$indent      echo \"\$(date +%T) \$kind · khởi động lại Google & gọi lại\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
+                appendLine("$indent    fi")
+                appendLine("$indent    sleep 0.2; j=\$((j + 1))")
+                appendLine("$indent  done")
+                if (guardKind != null) {
                     appendLine("  fi")
                 }
             }
@@ -216,7 +292,8 @@ object WatchScript {
      * Mẫu "[s]h", "[l]ogcat" để grep không khớp vào chính dòng lệnh này.
      */
     fun stopCommand(): String =
-        ": > /sdcard/Android/data/com.aikeybridge/files/$ENABLED_FILE 2>/dev/null; " +
+        ": > $TMP_ENABLED_PATH 2>/dev/null; " +
+            ": > /sdcard/Android/data/com.aikeybridge/files/$ENABLED_FILE 2>/dev/null; " +
             ": > /sdcard/Android/data/com.aikeybridge/files/$ALIVE_FILE 2>/dev/null; " +
             "ps -A -o PID,ARGS | grep -E '$STOP_PATTERN' | while read pid rest; do kill -9 \$pid; done"
 
@@ -227,6 +304,7 @@ object WatchScript {
     const val STATE_FILE = "script-state.log"
     const val ALIVE_FILE = "script-alive"
     const val ENABLED_FILE = "script-enabled"
+    const val TMP_ENABLED_PATH = "/data/local/tmp/akb-script-enabled"
 
     /** Các bước của lần gọi gần nhất kèm giờ, để biết script kẹt ở đâu. */
     const val TRACE_FILE = "script-trace.log"
