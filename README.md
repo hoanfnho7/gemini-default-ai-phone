@@ -36,6 +36,7 @@ App Android mã nguồn mở thay trợ lý gốc của ROM (Tiểu V / Jovi tr�
 > - **Tự cứu Circle to Search (`GOOGLE_CTS`) & Gemini sau khi dọn đa nhiệm**: bổ sung vòng kiểm tra focus + tự vá trợ lý + gọi lại cho `GOOGLE_CTS` (`LensientActivity`) và `GEMINI_SCREEN` khi trình dọn đa nhiệm của Vivo (`cleaner`) vừa tắt tiến trình `com.google.android.googlequicksearchbox:interactor`.
 > - **Chống daemon tự thoát & tiết kiệm pin nền**: chuyển `PID_FILE` và cờ trạng thái vào `/data/local/tmp/` để không bị ảnh hưởng bởi FUSE `/sdcard`; dùng **adaptive sleep** (`0.1s` khi có IPC, `2s` lúc màn hình sáng, `10s` và dãn watchdog lên 5 phút khi tắt màn hình, tự kiểm tra lại ngay khi bật màn hình).
 > - **Vá các lỗi nhỏ**: kiểm tra đủ cả `assistant` và `voice_interaction_service` (`&&`), ghi đủ khóa `assistant` và tự vá tức thì trong `LaunchActivity`, chặn vòng lặp khi `logcat` trả rỗng, tự cấp `SYSTEM_ALERT_WINDOW` cho app và dừng script sạch khi khôi phục mặc định.
+> - **Tải APK bản fork này**: [`Releases của hoanfnho7`](https://github.com/hoanfnho7/gemini-default-ai-phone/releases/latest) *(khác chữ ký với bản gốc của tác giả — nếu đang cài bản gốc thì gỡ trước rồi mới cài bản fork)*.
 
 ## Mục lục
 
