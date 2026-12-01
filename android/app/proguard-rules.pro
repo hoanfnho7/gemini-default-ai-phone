@@ -3,6 +3,7 @@
 -keep class com.aikeybridge.shell.EngineDaemonMain { *; }
 -keep class com.aikeybridge.shell.EngineBinderProvider { *; }
 -keep class com.aikeybridge.shell.WirelessAdbPairingReceiver { *; }
+-keep class com.aikeybridge.service.*TileService { *; }
 -keep class com.aikeybridge.shell.IShellService { *; }
 -keep class com.aikeybridge.shell.IShellService$* { *; }
 -keep class io.github.muntashirakon.adb.** { *; }

@@ -177,6 +177,10 @@ class WatchScriptTest {
         )
 
         assertTrue(script.contains("if [ \"\$kind\" = \"voice\" ]; then"))
+        assertTrue(script.contains("logcat -b events -d -v epoch -t 300"))
+        assertTrue(script.contains("grep -E 'intercept_power|SideSlideGestureBar-Bottom'"))
+        assertTrue(script.contains("last_trig#*intercept_power"))
+        assertTrue(script.contains("VivoGlobalActionsDialogPlugin"))
         assertTrue(script.contains("input keyevent 219"))
         assertTrue(script.contains("am start --user 0 -a com.aikeybridge.action.CTS -n com.aikeybridge/.LaunchActivity --es action_mode GOOGLE_CTS"))
         assertTrue(script.contains("input tap \$MX \$MY"))

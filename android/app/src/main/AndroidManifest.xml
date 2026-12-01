@@ -30,7 +30,6 @@
         <package android:name="com.hihonor.magicvoice" />
         <package android:name="com.huawei.vassistant" />
         <package android:name="cn.nubia.voiceassist" />
-        <package android:name="com.openai.chatgpt" />
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.vivo.permissionmanager" />
         <package android:name="com.vivo.voicewakeup" />
@@ -142,6 +141,30 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="wireless_adb_pairing" />
+        </service>
+
+        <!-- 2 nút nhanh trên Trung tâm điều khiển (Control Center): Gemini & Tìm kiếm màn hình -->
+        <service
+            android:name=".service.GeminiTileService"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@drawable/lc_sparkles"
+            android:label="Gemini"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+        <service
+            android:name=".service.CtsTileService"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@drawable/lc_scan_search"
+            android:label="Tìm kiếm màn hình"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
         </service>
 
         <provider

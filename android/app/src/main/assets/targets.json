@@ -181,50 +181,6 @@
           "hint": "Bỏ qua nếu app chưa cài."
         }
       ]
-    },
-    {
-      "id": "chatgpt",
-      "display_name": "ChatGPT Voice",
-      "packages": [
-        "com.openai.chatgpt"
-      ],
-      "launch": {
-        "type": "assist",
-        "action": "android.intent.action.ASSIST"
-      },
-      "launch_label": "trợ lý giọng nói của ChatGPT",
-      "beta": true,
-      "overlay_needs_default_assistant": false,
-      "voice_ui": {
-        "window_wait_ms": 2600,
-        "retry_interval_ms": 150,
-        "mic_view_id_regex": ".*(voice|speech).*",
-        "mic_content_desc_regex": "(?i)voice mode|start voice|giọng nói|chế độ giọng nói"
-      },
-      "provisioning": [],
-      "restore": []
-    },
-    {
-      "id": "claude",
-      "display_name": "Claude",
-      "packages": [
-        "com.anthropic.claude"
-      ],
-      "launch": {
-        "type": "assist",
-        "action": "android.intent.action.ASSIST"
-      },
-      "launch_label": "lớp phủ trợ lý của Claude",
-      "beta": true,
-      "overlay_needs_default_assistant": false,
-      "voice_ui": {
-        "window_wait_ms": 2600,
-        "retry_interval_ms": 150,
-        "mic_view_id_regex": ".*(voice|mic|dictat).*",
-        "mic_content_desc_regex": "(?i)voice mode|start voice|dictat|micro|giọng nói"
-      },
-      "provisioning": [],
-      "restore": []
     }
   ]
 }

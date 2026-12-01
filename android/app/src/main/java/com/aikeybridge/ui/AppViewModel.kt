@@ -160,7 +160,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val active = config.value
         val watch = active.shellWatch ?: return null
         val log = scriptEventLog?.absolutePath ?: "/dev/null"
-        val mic = active.target.overlayMic ?: catalog.target(AssistantTarget.GEMINI)?.overlayMic
+        val isGeminiDefault = active.target.id == AssistantTarget.GEMINI
+        val defaultCommand = when {
+            isGeminiDefault -> null
+            active.target.id == AssistantTarget.GOOGLE_CTS ->
+                "am start --user 0 -a com.aikeybridge.action.CTS -n com.aikeybridge/.LaunchActivity --es action_mode GOOGLE_CTS --ez from_script true >/dev/null 2>&1"
+            active.target.id == AssistantTarget.CUSTOM -> {
+                val pkg = active.target.packages.firstOrNull()?.takeIf { it.matches(Regex("[a-zA-Z0-9_.]+")) }
+                if (pkg != null) "monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1" else null
+            }
+            else ->
+                "am start --user 0 -n com.aikeybridge/.LaunchActivity --es target_id ${active.target.id} --ez from_script true >/dev/null 2>&1"
+        }
+        val mic = if (settingsRepository.state.value.autoMic) {
+            active.target.overlayMic ?: catalog.target(AssistantTarget.GEMINI)?.overlayMic
+        } else {
+            null
+        }
         return WatchScript.content(
             watch = watch,
             keyevent = active.target.shellKeyevent ?: GEMINI_ASSIST_KEY,
@@ -169,6 +185,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             mic = mic,
             voiceAction = active.voiceAction,
             buttonAction = active.buttonAction,
+            defaultCommand = defaultCommand,
+            defaultNeedsOverlayMic = isGeminiDefault,
         )
     }
 
@@ -728,13 +746,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectCustomTarget(entry: AppEntry) {
         settingsRepository.setTarget(AssistantTarget.CUSTOM, entry.packageName, entry.label)
-        _message.value = "Đích mới: ${entry.label}. App này không tự bật Micro."
+        syncRunningScriptIfNeeded(announce = "Đích mới: ${entry.label}.")
     }
 
     fun nudgeDismissDelay(deltaMs: Long) {
         val next = (config.value.dismissDelayMs + deltaMs)
             .coerceIn(ConfigResolver.MIN_DISMISS_DELAY, ConfigResolver.MAX_DISMISS_DELAY)
         settingsRepository.setDismissDelay(next)
+        syncRunningScriptIfNeeded()
     }
 
     fun nudgeMicTimeout(deltaMs: Long) {
@@ -746,7 +765,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun resetTuning() {
         settingsRepository.setDismissDelay(null)
         settingsRepository.setMicTimeout(null)
-        _message.value = "Đã trả độ trễ và timeout về mặc định của profile."
+        syncRunningScriptIfNeeded(announce = "Đã trả độ trễ về mặc định của profile.")
     }
 
     fun loadApps() {
@@ -825,13 +844,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setUsageMode(mode: UsageMode, announce: Boolean = true) {
-        if (mode == UsageMode.SCRIPT) scriptManuallyStopped = false
         settingsRepository.setUsageMode(mode)
+        if (mode == UsageMode.ONE_TIME) {
+            stopScript()
+            if (announce) {
+                _message.value = "Đã chuyển sang Chỉ dùng lối tắt và tắt Script nền."
+            }
+            return
+        }
+        if (mode == UsageMode.SCRIPT) scriptManuallyStopped = false
         refreshPermissions()
         if (announce) {
             _message.value = when (mode) {
-                UsageMode.ONE_TIME -> "Đã chuyển sang Cấu hình một lần — không cần Trợ năng."
-                UsageMode.SCRIPT -> "Đã chuyển sang Script nền — bật script trong màn Script nền."
+                UsageMode.ONE_TIME -> "Đã chuyển sang Chỉ dùng lối tắt — không chạy Script nền."
+                UsageMode.SCRIPT -> "Đã chuyển sang Script nền — tự động khởi chạy lại script."
                 UsageMode.FULL -> "Đã chuyển sang Đầy đủ — cần bật Trợ năng."
             }
         }

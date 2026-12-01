@@ -2,6 +2,8 @@ package com.aikeybridge
 
 import android.app.Activity
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import com.aikeybridge.data.ActionMode
 import com.aikeybridge.data.ConfigSource
@@ -14,9 +16,7 @@ import com.aikeybridge.service.AssistOverlay
 import com.aikeybridge.service.AssistantLauncher
 
 /**
- * Lối tắt "Gọi AI" / "Circle to Search" để gán vào phím tắt của ROM, chạm mặt lưng hoặc màn hình chính.
- * Có Trợ năng: giao cho service (lớp phủ nếu có Shizuku, tự bật Micro).
- * Không có Trợ năng: gọi lớp phủ trợ lý mặc định hoặc Google Circle to Search; không được thì mở thẳng app đích.
+ * Lối tắt "Gọi AI" / "Circle to Search" & các nút nhanh trên Trung tâm điều khiển (Control Center).
  */
 class LaunchActivity : Activity() {
 
@@ -25,47 +25,93 @@ class LaunchActivity : Activity() {
         overridePendingTransition(0, 0)
         super.onCreate(savedInstanceState)
 
+        val delayMs = intent?.getLongExtra(EXTRA_DELAY_MS, 0L)?.coerceIn(0L, 1500L) ?: 0L
+        if (delayMs > 0L) {
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (!isFinishing && !isDestroyed) {
+                    executeAndFinish()
+                }
+            }, delayMs)
+        } else {
+            executeAndFinish()
+        }
+    }
+
+    private fun executeAndFinish() {
+        val extraCustomApp = intent?.getBooleanExtra(EXTRA_CUSTOM_APP, false) == true
+        val extraTargetId = intent?.getStringExtra(EXTRA_TARGET_ID)
         val extraMode = intent?.getStringExtra(EXTRA_ACTION_MODE)
             ?.let { name -> ActionMode.entries.firstOrNull { it.name == name } }
             ?: if (intent?.action == ACTION_CTS) ActionMode.GOOGLE_CTS else null
         val fromScript = intent?.getBooleanExtra(EXTRA_FROM_SCRIPT, false) == true
-        val config = runCatching { ConfigSource(this).current() }.getOrNull()
+        val source = runCatching { ConfigSource(this) }.getOrNull()
+        val config = runCatching { source?.current() }.getOrNull()
+        val explicitTarget = extraTargetId?.let { id -> source?.catalog?.target(id) }
         val mode = extraMode ?: config?.shortcutAction ?: ActionMode.DEFAULT
 
         val engine = AssistantAccessibilityService.activeEngine
-        if (engine != null && !fromScript && (mode == ActionMode.DEFAULT || mode == ActionMode.GEMINI_VOICE)) {
+        if (!extraCustomApp && explicitTarget == null && engine != null && !fromScript && (mode == ActionMode.DEFAULT || mode == ActionMode.GEMINI_VOICE)) {
             engine.launchFromShortcut(mode)
         } else {
             Diagnostics.init(this)
             AttemptLog.init(this)
             val startedAt = SystemClock.elapsedRealtime()
-            val (outcome, flowName) = when (mode) {
-                ActionMode.GOOGLE_CTS -> {
-                    PermissionsReader.applyAssistantSecureSettingsFromApp(this, "google_cts")
-                    val cts = AssistOverlay.launchCircleToSearch(this)
-                    val res = if (cts.ok) cts else AssistOverlay.launch(this)
-                    res to "Google · Circle to Search"
-                }
-                ActionMode.GOOGLE_APP -> {
-                    val appRes = AssistantLauncher.launchPackage(this, AssistantLauncher.GOOGLE_PACKAGE, "Google")
-                    appRes to "Google"
-                }
-                ActionMode.GEMINI_SCREEN -> {
-                    PermissionsReader.applyAssistantSecureSettingsFromApp(this, "gemini")
+            val (outcome, flowName) = if (extraCustomApp) {
+                val settings = source?.settings?.state?.value
+                val customPkg = settings?.customTargetPackage?.takeIf { it.isNotBlank() }
+                val customLabel = settings?.customTargetLabel?.takeIf { it.isNotBlank() } ?: customPkg ?: "Ứng dụng khác"
+                if (customPkg != null) {
+                    val res = AssistantLauncher.launchPackage(this, customPkg, customLabel)
+                    res to customLabel
+                } else if (config != null) {
+                    val res = AssistantLauncher.launch(this, config.target)
+                    res to config.target.displayName
+                } else {
                     val assist = AssistOverlay.launch(this)
-                    val res = if (assist.ok || config == null) assist else AssistantLauncher.launch(this, config.target)
-                    res to "Gemini · Hỏi màn hình"
+                    assist to "Ứng dụng khác"
                 }
-                ActionMode.GEMINI_VOICE, ActionMode.DEFAULT -> {
-                    val targetId = config?.target?.id ?: "gemini"
-                    PermissionsReader.applyAssistantSecureSettingsFromApp(this, targetId)
-                    if (config == null) {
+            } else if (explicitTarget != null) {
+                val res = AssistantLauncher.launch(this, explicitTarget)
+                res to explicitTarget.displayName
+            } else {
+                when (mode) {
+                    ActionMode.GOOGLE_CTS -> {
+                        PermissionsReader.applyAssistantSecureSettingsFromApp(this, "google_cts")
+                        val cts = AssistOverlay.launchCircleToSearch(this)
+                        val res = if (cts.ok) cts else AssistOverlay.launch(this)
+                        res to "Google · Circle to Search"
+                    }
+                    ActionMode.GOOGLE_APP -> {
+                        val appRes = AssistantLauncher.launchPackage(this, AssistantLauncher.GOOGLE_PACKAGE, "Google")
+                        appRes to "Google"
+                    }
+                    ActionMode.GEMINI_SCREEN -> {
+                        PermissionsReader.applyAssistantSecureSettingsFromApp(this, "gemini")
                         val assist = AssistOverlay.launch(this)
-                        assist to "Gemini"
-                    } else {
+                        val res = if (assist.ok) assist else AssistantLauncher.launchPackage(this, PermissionsReader.GEMINI_PACKAGE, "Gemini")
+                        res to "Gemini · Hỏi màn hình"
+                    }
+                    ActionMode.GEMINI_VOICE -> {
+                        // Luôn mở đúng Gemini, tách biệt hoàn toàn khỏi mục Ứng dụng AI mặc định / Thanh cử chỉ.
+                        PermissionsReader.applyAssistantSecureSettingsFromApp(this, "gemini")
                         val assist = AssistOverlay.launch(this)
-                        val res = if (assist.ok) assist else AssistantLauncher.launch(this, config.target)
-                        res to config.target.displayName
+                        val res = if (assist.ok) assist else AssistantLauncher.launchPackage(this, PermissionsReader.GEMINI_PACKAGE, "Gemini")
+                        res to "Gemini"
+                    }
+                    ActionMode.DEFAULT -> {
+                        val targetId = config?.target?.id ?: "gemini"
+                        PermissionsReader.applyAssistantSecureSettingsFromApp(this, targetId)
+                        if (config == null) {
+                            val assist = AssistOverlay.launch(this)
+                            assist to "Gemini"
+                        } else if (!config.target.overlayNeedsDefaultAssistant) {
+                            val res = AssistantLauncher.launch(this, config.target)
+                            res to config.target.displayName
+                        } else {
+                            val assist = AssistOverlay.launch(this)
+                            val res = if (assist.ok) assist else AssistantLauncher.launch(this, config.target)
+                            res to config.target.displayName
+                        }
                     }
                 }
             }
@@ -93,6 +139,9 @@ class LaunchActivity : Activity() {
 
     companion object {
         const val EXTRA_ACTION_MODE = "action_mode"
+        const val EXTRA_TARGET_ID = "target_id"
+        const val EXTRA_CUSTOM_APP = "custom_app"
+        const val EXTRA_DELAY_MS = "delay_ms"
         const val EXTRA_FROM_SCRIPT = "from_script"
         const val ACTION_CTS = "com.aikeybridge.action.CTS"
     }
