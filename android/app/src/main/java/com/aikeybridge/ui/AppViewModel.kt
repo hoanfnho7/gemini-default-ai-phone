@@ -286,6 +286,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             shell.exec(EngineDaemonMain.bootstrapCommand(app))
             val active = config.value
             ensureAppPrivileges(active.target.id)
+            if (autoLockDevMode) {
+                // QUAN TRỌNG (OriginOS 6 / Android 16): phải tắt adb_enabled=0 & development_settings_enabled=0 TRƯỚC khi
+                // khởi chạy akb-gemini.sh, vì tắt Gỡ lỗi USB có thể làm init restart adbd và giết sạch script vừa bật.
+                lockDevModeAndKeepEngineAlive()
+            }
             if (active.provisioning.isNotEmpty()) {
                 _setup.value = SetupUiState.from(active.provisioning, active.restore).copy(running = true)
                 Diagnostics.info("setup", "Tự chạy ${active.provisioning.size} lệnh kích hoạt trước khi bật script · ${active.flowLabel}.")
@@ -320,12 +325,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val pid = status.stdout.trim().lineSequence().firstOrNull()?.trim()?.substringBefore(' ').orEmpty()
             val detached = if (running && pid.isNotEmpty()) logScriptCgroup(pid) else null
 
-            if (running && autoLockDevMode) {
-                PermissionsReader.lockDeveloperModeFromApp(app)
-                shell.exec(EngineDaemonMain.LOCK_DEV_MODE_CMD)
-                Diagnostics.success("script", "Đã tự động tắt Tùy chọn nhà phát triển & Gỡ lỗi để dùng app ngân hàng / VNeID.")
-            }
-
             _script.value = ScriptStatus(
                 running = running,
                 busy = false,
@@ -340,13 +339,38 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             )
             _message.value = when {
                 running && autoLockDevMode ->
-                    "Đã bật Script nền và tắt Gỡ lỗi / Tùy chọn nhà phát triển! Dùng ứng dụng ngân hàng & VNeID bình thường."
+                    "Đã tắt Gỡ lỗi / Tùy chọn nhà phát triển và bật Script nền ổn định! Dùng ngân hàng & VNeID bình thường."
                 running ->
-                    "Script nền đang chạy. Hãy bấm “Tắt Gỡ lỗi ngay” ở Bước 3 để dùng ứng dụng ngân hàng — script vẫn chạy."
+                    "Script nền đang chạy ổn định."
+                autoLockDevMode ->
+                    "Đã tắt Gỡ lỗi nhưng không giữ được Script (cần Gỡ lỗi không dây đang bật trên Wi-Fi)."
                 else ->
                     "Script không chạy được — xem Nhật ký."
             }
         }
+    }
+
+    /**
+     * Tắt Gỡ lỗi USB (`adb_enabled=0`) & ẩn Tùy chọn nhà phát triển (`development_settings_enabled=0`)
+     * trước khi chạy script, rồi đợi `adbd` ổn định và tự nối lại Engine nếu `adbd` vừa restart.
+     */
+    private suspend fun lockDevModeAndKeepEngineAlive(): Boolean {
+        val devOn = _permissions.value.devOptionsEnabled || _permissions.value.adbEnabled
+        if (!devOn) return true
+        val lockedFromApp = PermissionsReader.lockDeveloperModeFromApp(app)
+        val res = shell.exec(EngineDaemonMain.LOCK_DEV_MODE_CMD)
+        delay(550)
+        if (!ShizukuShell.isEngineOrShizukuReady(app) || !EngineBinderProvider.isAlive(app)) {
+            BuiltInWirelessAdb.connectAndBootstrapDaemon(app, allowAutoEnableWifiAdb = true)
+        }
+        if (ShizukuShell.isEngineOrShizukuReady(app)) {
+            shell.exec(EngineDaemonMain.bootstrapCommand(app))
+        }
+        val ok = lockedFromApp || res.ok
+        if (ok) {
+            Diagnostics.success("security", "Đã tắt Tùy chọn nhà phát triển & Gỡ lỗi USB trước khi chạy Script.")
+        }
+        return ok
     }
 
     private suspend fun ensureAppPrivileges(targetId: String = config.value.target.id) {
@@ -387,33 +411,59 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Tắt sạch Gỡ lỗi USB và Tùy chọn nhà phát triển bằng 1 chạm qua Engine nội bộ.
+     * Tắt sạch Gỡ lỗi USB và Tùy chọn nhà phát triển bằng 1 chạm, rồi tự kiểm tra & khởi chạy lại
+     * Script nền ngay sau khi `adbd` ổn định (tránh bị chết script trên OriginOS 6 / Android 16).
      */
     fun lockDeveloperMode() {
+        if (_script.value.busy) return
         scriptManuallyStopped = false
         vivoQueryJob?.cancel()
         viewModelScope.launch {
-            shell.exec(EngineDaemonMain.bootstrapCommand(app))
-            ensureAppPrivileges()
-            if (_script.value.running != true) {
-                ensureWatchScriptStartedQuietly()
-            }
-            val lockedFromApp = PermissionsReader.lockDeveloperModeFromApp(app)
-            val res = shell.exec(EngineDaemonMain.LOCK_DEV_MODE_CMD)
-            delay(200)
-            refreshPermissions()
-            if (lockedFromApp || res.ok || (!_permissions.value.devOptionsEnabled && !_permissions.value.adbEnabled)) {
-                Diagnostics.success("security", "Đã tắt Tùy chọn nhà phát triển & Gỡ lỗi — dùng ứng dụng ngân hàng & VNeID bình thường.")
-                _message.value = "Đã bật Script nền và tắt Tùy chọn nhà phát triển / Gỡ lỗi! Dùng ứng dụng ngân hàng & VNeID bình thường."
-            } else {
-                Intents.openDeveloperSettings(app)
-                _message.value = "Hãy gạt tắt công tắc Tùy chọn nhà phát triển ở đầu trang."
+            _script.update { it.copy(busy = true) }
+            try {
+                shell.exec(EngineDaemonMain.bootstrapCommand(app))
+                ensureAppPrivileges()
+                val locked = lockDevModeAndKeepEngineAlive()
+                val shellReady = ShizukuShell.isEngineOrShizukuReady(app)
+                var scriptRunning = false
+                if (shellReady) {
+                    val status = shell.exec(WatchScript.statusCommand())
+                    if (status.stdout.isNotBlank()) {
+                        val pid = status.stdout.trim().lineSequence().firstOrNull()?.trim()?.substringBefore(' ').orEmpty()
+                        val detached = if (pid.isNotEmpty()) logScriptCgroup(pid) else null
+                        _script.value = ScriptStatus(running = true, busy = false, pid = pid, detachedFromAdbd = detached)
+                        scriptRunning = true
+                    } else {
+                        ensureWatchScriptStartedQuietly()
+                        scriptRunning = _script.value.running == true
+                    }
+                } else {
+                    _script.update { it.copy(running = false, pid = "", busy = false) }
+                }
+                refreshPermissions()
+                val devOff = !_permissions.value.devOptionsEnabled && !_permissions.value.adbEnabled
+                if (locked || devOff) {
+                    _message.value = if (scriptRunning) {
+                        "Đã tắt Tùy chọn nhà phát triển / Gỡ lỗi USB — Script nền vẫn đang chạy ổn định!"
+                    } else {
+                        "Đã tắt Gỡ lỗi, nhưng Script dừng do không còn Gỡ lỗi không dây. Hãy bật lại khi có Wi-Fi."
+                    }
+                } else {
+                    Intents.openDeveloperSettings(app)
+                    _message.value = "Hãy gạt tắt công tắc Tùy chọn nhà phát triển ở đầu trang."
+                }
+            } finally {
+                _script.update { it.copy(busy = false) }
             }
         }
     }
 
     /** Kết nối Engine nội bộ qua Gỡ lỗi không dây (hoặc đánh thức daemon sẵn có trong RAM). */
     fun connectBuiltInEngine() {
+        if (BuiltInWirelessAdb.state.value.connecting) {
+            _message.value = "Đang kết nối Gỡ lỗi không dây, vui lòng đợi vài giây…"
+            return
+        }
         if (settingsRepository.state.value.shellBackend == ShellBackend.SHIZUKU) {
             settingsRepository.setShellBackend(ShellBackend.AUTO)
         }
@@ -427,7 +477,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _message.value = "Đã kết nối Engine nội bộ (UID 2000) trong RAM!"
                 return@launch
             }
-            val ok = BuiltInWirelessAdb.connectAndBootstrapDaemon(app)
+            val ok = BuiltInWirelessAdb.connectAndBootstrapDaemon(app, allowAutoEnableWifiAdb = true)
             if (ok && _script.value.running != true) {
                 ensureWatchScriptStartedQuietly()
             }
@@ -435,7 +485,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (ok) {
                 _message.value = "Đã kết nối Engine nội bộ qua Gỡ lỗi không dây!"
             } else {
-                startWirelessPairing()
+                BuiltInWirelessAdb.startPairingFlow(app)
+                Intents.openWirelessDebuggingSettings(app)
+                _message.value = if (BuiltInWirelessAdb.isPaired(app)) {
+                    "Hãy gạt bật Gỡ lỗi không dây (hoặc bấm Cho phép mạng Wi-Fi này) — app sẽ tự nối và quay lại ngay."
+                } else {
+                    "Mở Gỡ lỗi không dây → Ghép nối thiết bị bằng mã ghép nối, rồi nhập 6 số vào thanh thông báo."
+                }
             }
         }
     }
@@ -543,6 +599,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val autoStartingScript = java.util.concurrent.atomic.AtomicBoolean(false)
     private val autoConnectingWifiAdb = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile
+    private var lastAutoConnectAtMs = 0L
+    @Volatile
     private var scriptUpdatedThisProcess = false
     @Volatile
     private var scriptManuallyStopped = false
@@ -594,6 +652,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             nativeAssistantPackages = active.profile.assistantPackages,
         )
         _permissions.value = snap
+        val nowMs = System.currentTimeMillis()
         if (!snap.shizukuGranted &&
             !scriptManuallyStopped &&
             currentSettings.usageMode == UsageMode.SCRIPT &&
@@ -602,12 +661,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             !_setup.value.running &&
             !_script.value.busy &&
             !exporting &&
+            !BuiltInWirelessAdb.state.value.connecting &&
+            nowMs - lastAutoConnectAtMs >= 15_000L &&
             BuiltInWirelessAdb.canAutoEnableWifiAdb(app) &&
             autoConnectingWifiAdb.compareAndSet(false, true)
         ) {
+            lastAutoConnectAtMs = nowMs
             viewModelScope.launch {
-                val ok = BuiltInWirelessAdb.connectAndBootstrapDaemon(app, allowAutoEnableWifiAdb = true)
-                if (ok) refreshPermissions()
+                try {
+                    val ok = BuiltInWirelessAdb.connectAndBootstrapDaemon(app, allowAutoEnableWifiAdb = true)
+                    if (ok) refreshPermissions()
+                } finally {
+                    autoConnectingWifiAdb.set(false)
+                }
             }
         }
         if (snap.shizukuGranted &&

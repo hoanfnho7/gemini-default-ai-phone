@@ -52,6 +52,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -99,6 +101,8 @@ object BuiltInWirelessAdb {
 
     internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val connectMutex = Mutex()
+
     private val _state = MutableStateFlow(WirelessAdbUiState())
     val state: StateFlow<WirelessAdbUiState> = _state.asStateFlow()
 
@@ -140,7 +144,7 @@ object BuiltInWirelessAdb {
             return object : AbsAdbConnectionManager() {
                 init {
                     setApi(Build.VERSION.SDK_INT)
-                    setTimeout(6, TimeUnit.SECONDS)
+                    setTimeout(3, TimeUnit.SECONDS)
                     setThrowOnUnauthorised(true)
                 }
 
@@ -205,14 +209,14 @@ object BuiltInWirelessAdb {
                 if (prevPort != port) {
                     Diagnostics.info("adb", "Phát hiện cổng kết nối Gỡ lỗi không dây: $host:$port")
                 }
-                // Nếu máy đã ghép nối từ trước và người dùng vừa gạt bật Gỡ lỗi không dây, tự kết nối luôn!
+                // Nếu máy đã ghép nối từ trước và người dùng vừa gạt bật Gỡ lỗi không dây, tự kết nối & quay lại app ngay giống Shizuku!
                 if (_state.value.pairedBefore &&
                     !EngineBinderProvider.isAlive(appContext) &&
                     !_state.value.connecting &&
                     _state.value.pairingPort <= 0
                 ) {
                     scope.launch {
-                        val booted = connectAndBootstrapDaemon(appContext)
+                        val booted = connectAndBootstrapDaemon(appContext, allowAutoEnableWifiAdb = false)
                         if (booted && _state.value.pairingActive) {
                             stopMdns()
                             stopPairingForegroundService(appContext)
@@ -226,8 +230,14 @@ object BuiltInWirelessAdb {
                             showResultNotification(
                                 appContext,
                                 title = "Đã bật Engine nội bộ thành công!",
-                                body = "Chạm vào đây để quay lại AI Key Bridge và bật Script nền (tự tắt Gỡ lỗi).",
+                                body = "Đang quay lại AI Key Bridge để kích hoạt Script nền.",
                             )
+                            runCatching {
+                                val openApp = Intent(appContext, MainActivity::class.java).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                                }
+                                appContext.startActivity(openApp)
+                            }
                         }
                     }
                 }
@@ -401,14 +411,17 @@ object BuiltInWirelessAdb {
      * chủ động kết nối / mở app trên Wi-Fi — hoạt động ngay cả khi Tùy chọn nhà phát triển đang tắt (`dev=0`).
      * Tuyệt đối KHÔNG gọi trong vòng lặp nền để tránh bung popup khi rời Wi-Fi.
      */
-    private suspend fun tryAutoEnableWifiAdb(context: Context): Boolean {
+    private fun tryAutoEnableWifiAdb(context: Context): Boolean {
         if (!canAutoEnableWifiAdb(context)) return false
+        val alreadyOn = runCatching {
+            Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) == 1
+        }.getOrDefault(false)
+        if (alreadyOn) return true
         val enabled = runCatching {
             Settings.Global.putInt(context.contentResolver, "adb_wifi_enabled", 1)
         }.getOrDefault(false)
         if (enabled) {
             Diagnostics.info("adb", "Đã tự bật Gỡ lỗi không dây trên Wi-Fi bằng WRITE_SECURE_SETTINGS.")
-            delay(750)
         }
         return enabled
     }
@@ -416,6 +429,7 @@ object BuiltInWirelessAdb {
     /**
      * Kết nối tới Gỡ lỗi không dây (tự bật `adb_wifi_enabled=1` trên Wi-Fi nếu đã ghép nối & có
      * `WRITE_SECURE_SETTINGS`, giống Shizuku) và dựng [EngineDaemonMain] (`UID 2000`) lên RAM.
+     * Bọc trong [connectMutex] để tránh 2 luồng tự động + bấm tay đâm nhau làm đứng quay mãi.
      */
     suspend fun connectAndBootstrapDaemon(
         context: Context,
@@ -424,50 +438,54 @@ object BuiltInWirelessAdb {
         val appContext = context.applicationContext
         if (EngineBinderProvider.isAlive(appContext)) return@withContext true
 
-        // Thử đánh thức daemon sẵn có trong RAM trước (trường hợp đã bật trong lần khởi động này)
-        EngineBinderProvider.requestDaemonReconnect(appContext)
-        repeat(6) {
-            if (EngineBinderProvider.isAlive(appContext)) {
-                EngineBinderProvider.notifyStateChanged()
-                return@withContext true
-            }
-            delay(60)
-        }
+        connectMutex.withLock {
+            if (EngineBinderProvider.isAlive(appContext)) return@withLock true
 
-        _state.update { it.copy(connecting = true) }
-        try {
-            val mgr = getManager(appContext)
-            val connected = ensureAdbConnected(appContext, mgr, allowAutoEnableWifiAdb)
-            if (!connected) {
-                return@withContext false
-            }
-
-            setPaired(appContext, true)
-
-            // Đặt sẵn yêu cầu kết nối mới trước khi khởi chạy EngineDaemonMain
+            // Thử đánh thức daemon sẵn có trong RAM trước (trường hợp đã bật trong lần khởi động này)
             EngineBinderProvider.requestDaemonReconnect(appContext)
-
-            // Khởi chạy EngineDaemonMain tách khỏi cgroup adbd
-            val cmd = EngineDaemonMain.bootstrapCommand(appContext)
-            execDirectOnAdb(mgr, cmd)
-
-            // Chờ tối đa 3 giây để EngineDaemonMain sẵn sàng
-            repeat(35) { step ->
+            repeat(5) {
                 if (EngineBinderProvider.isAlive(appContext)) {
                     EngineBinderProvider.notifyStateChanged()
-                    Diagnostics.success("engine", "Engine nội bộ (UID 2000) đã kết nối qua Gỡ lỗi không dây.")
-                    return@withContext true
+                    return@withLock true
                 }
-                if (step == 10 || step == 22) {
-                    EngineBinderProvider.requestDaemonReconnect(appContext)
-                }
-                delay(85)
+                delay(60)
             }
-            val alive = EngineBinderProvider.isAlive(appContext)
-            if (alive) EngineBinderProvider.notifyStateChanged()
-            return@withContext alive
-        } finally {
-            _state.update { it.copy(connecting = false) }
+
+            _state.update { it.copy(connecting = true) }
+            try {
+                val mgr = getManager(appContext)
+                val connected = ensureAdbConnected(appContext, mgr, allowAutoEnableWifiAdb)
+                if (!connected) {
+                    return@withLock false
+                }
+
+                setPaired(appContext, true)
+
+                // Đặt sẵn yêu cầu kết nối mới trước khi khởi chạy EngineDaemonMain
+                EngineBinderProvider.requestDaemonReconnect(appContext)
+
+                // Khởi chạy EngineDaemonMain tách khỏi cgroup adbd
+                val cmd = EngineDaemonMain.bootstrapCommand(appContext)
+                execDirectOnAdb(mgr, cmd)
+
+                // Chờ tối đa 3 giây để EngineDaemonMain sẵn sàng
+                repeat(35) { step ->
+                    if (EngineBinderProvider.isAlive(appContext)) {
+                        EngineBinderProvider.notifyStateChanged()
+                        Diagnostics.success("engine", "Engine nội bộ (UID 2000) đã kết nối qua Gỡ lỗi không dây.")
+                        return@withLock true
+                    }
+                    if (step == 10 || step == 22) {
+                        EngineBinderProvider.requestDaemonReconnect(appContext)
+                    }
+                    delay(85)
+                }
+                val alive = EngineBinderProvider.isAlive(appContext)
+                if (alive) EngineBinderProvider.notifyStateChanged()
+                return@withLock alive
+            } finally {
+                _state.update { it.copy(connecting = false) }
+            }
         }
     }
 
@@ -476,9 +494,11 @@ object BuiltInWirelessAdb {
      */
     suspend fun execViaWirelessAdb(context: Context, command: String): ShellResult? = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
-        val mgr = getManager(appContext)
-        if (!ensureAdbConnected(appContext, mgr)) return@withContext null
-        execDirectOnAdb(mgr, command)
+        connectMutex.withLock {
+            val mgr = getManager(appContext)
+            if (!ensureAdbConnected(appContext, mgr)) return@withLock null
+            execDirectOnAdb(mgr, command)
+        }
     }
 
     private suspend fun ensureAdbConnected(
@@ -490,8 +510,10 @@ object BuiltInWirelessAdb {
         var wifiAdbOn = runCatching {
             Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) == 1
         }.getOrDefault(false)
+        var justAutoEnabled = false
         if (!wifiAdbOn && !_state.value.pairingActive && allowAutoEnableWifiAdb) {
             if (tryAutoEnableWifiAdb(context)) {
+                justAutoEnabled = true
                 wifiAdbOn = runCatching {
                     Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) == 1
                 }.getOrDefault(false)
@@ -499,20 +521,25 @@ object BuiltInWirelessAdb {
         }
         if (!wifiAdbOn && !_state.value.pairingActive) return false
 
-        repeat(3) { attempt ->
-            var port = _state.value.connectPort
-            var host = _state.value.connectHost
-            if (port <= 0 || attempt > 0) {
-                val discovered = discoverServiceOnce(
-                    context = context,
-                    serviceType = SERVICE_TYPE_TLS_CONNECT,
-                    timeoutMs = if (attempt == 0) 3_800L else 2_500L,
-                )
-                if (discovered != null) {
-                    host = discovered.first
-                    port = discovered.second
-                    _state.update { it.copy(connectHost = host, connectPort = port) }
-                }
+        // Luôn quét mDNS tươi trước để tránh thử nhầm cổng cũ đã chết sau khi reboot hoặc tắt/bật Wi-Fi ADB.
+        repeat(2) { attempt ->
+            val timeoutMs = when {
+                attempt == 0 && justAutoEnabled -> 5_500L
+                attempt == 0 -> 3_200L
+                else -> 2_200L
+            }
+            val discovered = discoverServiceOnce(
+                context = context,
+                serviceType = SERVICE_TYPE_TLS_CONNECT,
+                timeoutMs = timeoutMs,
+            )
+            var host = discovered?.first.orEmpty()
+            var port = discovered?.second ?: -1
+            if (port > 0) {
+                _state.update { it.copy(connectHost = host, connectPort = port) }
+            } else if (attempt == 0 && _state.value.connectPort > 0) {
+                host = _state.value.connectHost
+                port = _state.value.connectPort
             }
 
             if (port > 0) {
@@ -533,10 +560,12 @@ object BuiltInWirelessAdb {
                         return true
                     }
                 }
+                // Cổng này không kết nối được -> xóa cache để lượt sau chỉ dùng cổng mDNS mới.
+                _state.update { it.copy(connectPort = -1) }
             }
 
-            if (attempt < 2) {
-                delay(350)
+            if (attempt == 0) {
+                delay(300)
             }
         }
         return false
