@@ -181,8 +181,11 @@ class WatchScriptTest {
         assertTrue(script.contains("grep -E 'intercept_power|SideSlideGestureBar-Bottom'"))
         assertTrue(script.contains("last_trig#*intercept_power"))
         assertTrue(script.contains("VivoGlobalActionsDialogPlugin"))
+        assertTrue(script.contains("Focus entering.*CopilotPanelWindow"))
         assertTrue(script.contains("input keyevent 219"))
-        assertTrue(script.contains("am start --user 0 -a com.aikeybridge.action.CTS -n com.aikeybridge/.LaunchActivity --es action_mode GOOGLE_CTS"))
+        assertTrue(script.contains("if pidof com.aikeybridge >/dev/null 2>&1; then cmd activity broadcast"))
+        assertTrue(script.contains(BuiltInWirelessAdb.ACTION_LAUNCH_CTS))
+        assertTrue(script.contains("am start --user 0 --activity-no-animation -a com.aikeybridge.action.CTS -n com.aikeybridge/.LaunchActivity --es action_mode GOOGLE_CTS"))
         assertTrue(script.contains("input tap \$MX \$MY"))
 
         val screenOnly = WatchScript.content(
@@ -272,7 +275,7 @@ class WatchScriptTest {
         )
         assertTrue(ctsScript.contains("[ -z \"\$line\" ] && { sleep 1; continue; }"))
         assertTrue(ctsScript.contains("heal_assist"))
-        assertTrue(ctsScript.contains("mCurrentFocus=.*(Omnient|FloatyActivity|googlequicksearchbox)"))
+        assertTrue(ctsScript.contains("\${focus#*Omnient}"))
         assertTrue(ctsScript.contains("am force-stop com.google.android.googlequicksearchbox"))
         assertTrue(WatchScript.stopCommand().contains(WatchScript.TMP_ENABLED_PATH))
     }

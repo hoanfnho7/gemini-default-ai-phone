@@ -31,6 +31,7 @@ object WatchScript {
         buttonAction: ActionMode = ActionMode.DEFAULT,
         defaultCommand: String? = null,
         defaultNeedsOverlayMic: Boolean = true,
+        overlayOwner: String? = mic?.owner,
     ): String {
         val pattern = listOfNotNull(watch.panel, watch.button).joinToString("|")
         val panelCase = watch.panel.split('|').filter { it.isNotBlank() }.joinToString("|") { "*$it*" }
@@ -44,17 +45,26 @@ object WatchScript {
                 (buttonAction == ActionMode.DEFAULT && defaultNeedsOverlayMic)
             )
         val activeMic = mic?.takeIf { voiceTapMic || buttonTapMic }
-        val voiceOverlayGuard = !voiceTapMic && (
-            voiceAction == ActionMode.GOOGLE_CTS ||
-                (voiceAction == ActionMode.GEMINI_SCREEN && mic?.owner != null)
-            )
-        val buttonOverlayGuard = !buttonTapMic && (
-            buttonAction == ActionMode.GOOGLE_CTS ||
-                (buttonAction == ActionMode.GEMINI_SCREEN && mic?.owner != null)
-            )
+        val isGoogleOverlayAction = { mode: ActionMode ->
+            mode == ActionMode.GOOGLE_CTS ||
+                (overlayOwner != null && (
+                    mode == ActionMode.GEMINI_SCREEN ||
+                        mode == ActionMode.GEMINI_VOICE ||
+                        (mode == ActionMode.DEFAULT && defaultNeedsOverlayMic)
+                    ))
+        }
+        val voiceOverlayGuard = !voiceTapMic && isGoogleOverlayAction(voiceAction)
+        val buttonOverlayGuard = !buttonTapMic && isGoogleOverlayAction(buttonAction)
         val splitPowerFromPanel = voiceAction != buttonAction && watch.panel.contains("CopilotPanelWindow")
+        val listenPattern = if (splitPowerFromPanel) {
+            listOfNotNull("Focus entering.*CopilotPanelWindow", watch.button).joinToString("|")
+        } else {
+            pattern
+        }
         val voiceCmd = launchCommandFor(voiceAction, keyevent, defaultCommand)
         val buttonCmd = launchCommandFor(buttonAction, keyevent, defaultCommand)
+        val voiceRetryCmd = retryLaunchCommandFor(voiceAction, keyevent, defaultCommand)
+        val buttonRetryCmd = retryLaunchCommandFor(buttonAction, keyevent, defaultCommand)
         val defaultKeyeventCmd = "input keyevent $keyevent"
         return buildString {
             appendLine("#!/system/bin/sh")
@@ -133,35 +143,46 @@ object WatchScript {
             }
             appendLine("while true; do")
             appendLine("  logcat -b events -c")
-            appendLine("  line=\$(logcat -b events -e '$pattern' -m 1)")
+            appendLine("  line=\$(logcat -b events -e '$listenPattern' -m 1)")
             appendLine("  [ -z \"\$line\" ] && { sleep 1; continue; }")
             if (splitPowerFromPanel) {
-                appendLine("  # Phân biệt Giữ nút nguồn (intercept_power trong 4s gần nhất, kể cả khi Jovi vừa unfreeze sau 30 phút idle)")
-                appendLine("  # với Giữ thanh cử chỉ (SideSlideGestureBar-Bottom) hoặc khẩu lệnh Hi Jovi.")
-                appendLine("  last_trig=\$(logcat -b events -d -v epoch -t 300 2>/dev/null | grep -E 'intercept_power|SideSlideGestureBar-Bottom' | tail -n 1)")
                 appendLine("  case \"\$line\" in")
                 appendLine("    *\"Focus leaving\"*) continue ;;")
                 appendLine("    $panelCase)")
+                appendLine("      # Bắn Back ngay lập tức trước khi đọc logcat phân loại nút, để Jovi đóng song song (tránh bị bóp CPU trong Game Space).")
+                appendLine("      input keyevent 4")
+                appendLine("      # Phân biệt Giữ nút nguồn (intercept_power trong 4s gần nhất, kể cả khi Jovi vừa unfreeze sau 30 phút idle)")
+                appendLine("      # với Giữ thanh cử chỉ (SideSlideGestureBar-Bottom) hoặc khẩu lệnh Hi Jovi.")
+                appendLine("      last_trig=\$(logcat -b events -d -v epoch -t 300 2>/dev/null | grep -E 'intercept_power|SideSlideGestureBar-Bottom' | tail -n 1)")
                 appendLine("      kind=voice")
                 appendLine("      if [ \"\${last_trig#*intercept_power}\" != \"\$last_trig\" ]; then")
                 appendLine("        ts=\"\${last_trig%%.*}\"; ts=\"\${ts##* }\"; now_s=\$(date +%s)")
                 appendLine("        if [ \"\$ts\" -gt 0 ] 2>/dev/null && [ \$((now_s - ts)) -le 4 ]; then kind=button; fi")
                 appendLine("      fi")
-                appendLine("      # Chờ CopilotPanelWindow nhận focus (Focus entering đến sau Focus request ~50-100ms) rồi mới gửi Back.")
-                appendLine("      sleep 0.12")
-                appendLine("      input keyevent 4")
-                appendLine("      if [ \"\$kind\" = \"button\" ]; then")
-                appendLine("        # Đảm bảo CopilotPanelWindow đã đóng hẳn trước khi chụp màn hình cho Circle to Search.")
+                val ctsFastDismissCond = when {
+                    voiceAction == ActionMode.GOOGLE_CTS && buttonAction == ActionMode.GOOGLE_CTS -> "true"
+                    voiceAction == ActionMode.GOOGLE_CTS -> "[ \"\$kind\" = \"voice\" ]"
+                    buttonAction == ActionMode.GOOGLE_CTS -> "[ \"\$kind\" = \"button\" ]"
+                    else -> "false"
+                }
+                val micWaitCond = when {
+                    voiceTapMic && buttonTapMic -> "true"
+                    voiceTapMic -> "[ \"\$kind\" = \"voice\" ]"
+                    buttonTapMic -> "[ \"\$kind\" = \"button\" ]"
+                    else -> "false"
+                }
+                appendLine("      if $micWaitCond; then")
+                appendLine("        sleep $dismiss")
+                appendLine("      else")
+                appendLine("        # Xác nhận CopilotPanelWindow đã rời focus (last_trig ở trên đã ăn ~50ms song song rồi); nếu còn mở (game nặng/màn ngang) thì Back thêm.")
                 appendLine("        d=0")
-                appendLine("        while [ \$d -lt 4 ]; do")
-                appendLine("          sleep 0.1")
+                appendLine("        while [ \$d -lt 5 ]; do")
                 appendLine("          if ! timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*CopilotPanelWindow'; then break; fi")
                 appendLine("          input keyevent 4")
+                appendLine("          sleep 0.08")
                 appendLine("          d=\$((d + 1))")
                 appendLine("        done")
-                appendLine("        sleep 0.15")
-                appendLine("      else")
-                appendLine("        sleep $dismiss")
+                appendLine("        if $ctsFastDismissCond; then sleep 0.12; fi")
                 appendLine("      fi")
                 appendLine("      ;;")
                 appendLine("    *) kind=button ;;")
@@ -256,24 +277,24 @@ object WatchScript {
                     appendLine("  if [ \"\$kind\" = \"$guardKind\" ]; then")
                 }
                 val retryCmd = when {
-                    guardKind == "voice" -> voiceCmd
-                    guardKind == "button" -> buttonCmd
-                    voiceCmd == buttonCmd -> voiceCmd
-                    else -> "if [ \"\$kind\" = \"voice\" ]; then $voiceCmd; else $buttonCmd; fi"
+                    guardKind == "voice" -> voiceRetryCmd
+                    guardKind == "button" -> buttonRetryCmd
+                    voiceRetryCmd == buttonRetryCmd -> voiceRetryCmd
+                    else -> "if [ \"\$kind\" = \"voice\" ]; then $voiceRetryCmd; else $buttonRetryCmd; fi"
                 }
-                val overlayFocus = "timeout 2 dumpsys window displays 2>/dev/null | grep -qE 'mCurrentFocus=.*(Omnient|FloatyActivity|googlequicksearchbox)'"
                 appendLine("$indent  # Xác nhận lớp phủ Google / Circle to Search đã hiện; nếu Vivo cleaner vừa giết :interactor thì tự vá & gọi lại.")
                 appendLine("$indent  # Nếu người dùng giữ nút nguồn quá lâu làm hiện menu Tắt nguồn (VivoGlobalActionsDialogPlugin) thì dừng retry.")
                 appendLine("$indent  j=0")
                 appendLine("$indent  while [ \$j -lt 18 ]; do")
-                appendLine("$indent    if $overlayFocus; then break; fi")
-                appendLine("$indent    if timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*VivoGlobalActionsDialogPlugin'; then break; fi")
-                appendLine("$indent    if [ \$j -eq 6 ]; then")
+                appendLine("$indent    focus=\$(timeout 1 dumpsys window displays 2>/dev/null | grep 'mCurrentFocus=')")
+                appendLine("$indent    if [ \"\${focus#*Omnient}\" != \"\$focus\" ] || [ \"\${focus#*FloatyActivity}\" != \"\$focus\" ] || [ \"\${focus#*googlequicksearchbox}\" != \"\$focus\" ]; then break; fi")
+                appendLine("$indent    if [ \"\${focus#*VivoGlobalActionsDialogPlugin}\" != \"\$focus\" ]; then break; fi")
+                appendLine("$indent    if [ \$j -eq 8 ]; then")
                 appendLine("$indent      heal_assist")
                 appendLine("$indent      $retryCmd")
                 appendLine("$indent      echo \"\$(date +%T) \$kind · gọi lại sau khi kiểm tra trợ lý\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
                 appendLine("$indent    fi")
-                appendLine("$indent    if [ \$j -eq 12 ]; then")
+                appendLine("$indent    if [ \$j -eq 13 ]; then")
                 appendLine("$indent      heal_assist")
                 appendLine("$indent      timeout 3 am force-stop com.google.android.googlequicksearchbox && sleep 1")
                 appendLine("$indent      $retryCmd")
@@ -291,15 +312,23 @@ object WatchScript {
         }
     }
 
+    private const val CTS_ACTIVITY_CMD =
+        "am start --user 0 --activity-no-animation -a com.aikeybridge.action.CTS -n com.aikeybridge/.LaunchActivity --es action_mode GOOGLE_CTS --ez from_script true >/dev/null 2>&1"
+
     private fun launchCommandFor(mode: ActionMode, keyevent: Int, defaultCommand: String? = null): String = when (mode) {
         ActionMode.GOOGLE_CTS ->
-            "am start --user 0 -a com.aikeybridge.action.CTS -n com.aikeybridge/.LaunchActivity --es action_mode GOOGLE_CTS --ez from_script true >/dev/null 2>&1"
+            "if pidof com.aikeybridge >/dev/null 2>&1; then cmd activity broadcast -n com.aikeybridge/.shell.WirelessAdbPairingReceiver -a ${BuiltInWirelessAdb.ACTION_LAUNCH_CTS} --receiver-include-background >/dev/null 2>&1; else $CTS_ACTIVITY_CMD; fi"
         ActionMode.GOOGLE_APP ->
             "monkey -p com.google.android.googlequicksearchbox -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1"
         ActionMode.DEFAULT ->
             defaultCommand ?: "input keyevent $keyevent"
         ActionMode.GEMINI_VOICE, ActionMode.GEMINI_SCREEN ->
             "input keyevent $keyevent"
+    }
+
+    private fun retryLaunchCommandFor(mode: ActionMode, keyevent: Int, defaultCommand: String? = null): String = when (mode) {
+        ActionMode.GOOGLE_CTS -> CTS_ACTIVITY_CMD
+        else -> launchCommandFor(mode, keyevent, defaultCommand)
     }
 
     /** 0.642 → 642: sh chỉ tính số nguyên. */

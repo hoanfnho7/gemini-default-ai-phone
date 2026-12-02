@@ -177,6 +177,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             null
         }
+        val overlayOwner = if (isGeminiDefault || active.target.id == AssistantTarget.GOOGLE_CTS) {
+            "com.google.android.googlequicksearchbox"
+        } else {
+            mic?.owner
+        }
         return WatchScript.content(
             watch = watch,
             keyevent = active.target.shellKeyevent ?: GEMINI_ASSIST_KEY,
@@ -187,6 +192,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             buttonAction = active.buttonAction,
             defaultCommand = defaultCommand,
             defaultNeedsOverlayMic = isGeminiDefault,
+            overlayOwner = overlayOwner,
         )
     }
 
@@ -535,6 +541,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var vivoQueryJob: Job? = null
     private val vivoQueryRunning = java.util.concurrent.atomic.AtomicBoolean(false)
     private val autoStartingScript = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val autoConnectingWifiAdb = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile
     private var scriptUpdatedThisProcess = false
     @Volatile
@@ -587,6 +594,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             nativeAssistantPackages = active.profile.assistantPackages,
         )
         _permissions.value = snap
+        if (!snap.shizukuGranted &&
+            !scriptManuallyStopped &&
+            currentSettings.usageMode == UsageMode.SCRIPT &&
+            currentSettings.redirectEnabled &&
+            currentSettings.shellBackend != ShellBackend.SHIZUKU &&
+            !_setup.value.running &&
+            !_script.value.busy &&
+            !exporting &&
+            BuiltInWirelessAdb.canAutoEnableWifiAdb(app) &&
+            autoConnectingWifiAdb.compareAndSet(false, true)
+        ) {
+            viewModelScope.launch {
+                val ok = BuiltInWirelessAdb.connectAndBootstrapDaemon(app, allowAutoEnableWifiAdb = true)
+                if (ok) refreshPermissions()
+            }
+        }
         if (snap.shizukuGranted &&
             !scriptManuallyStopped &&
             currentSettings.usageMode == UsageMode.SCRIPT &&

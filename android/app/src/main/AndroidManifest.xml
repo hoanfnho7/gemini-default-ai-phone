@@ -131,6 +131,7 @@
                 <action android:name="com.aikeybridge.action.ANCHOR_ADB_WIFI" />
                 <action android:name="com.aikeybridge.action.LOCK_DEV_MODE" />
                 <action android:name="com.aikeybridge.action.HEAL_ASSISTANT" />
+                <action android:name="com.aikeybridge.action.LAUNCH_CTS" />
             </intent-filter>
         </receiver>
 

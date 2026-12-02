@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -90,6 +91,7 @@ object BuiltInWirelessAdb {
     const val ACTION_ANCHOR_ADB_WIFI = "com.aikeybridge.action.ANCHOR_ADB_WIFI"
     const val ACTION_LOCK_DEV_MODE = "com.aikeybridge.action.LOCK_DEV_MODE"
     const val ACTION_HEAL_ASSISTANT = "com.aikeybridge.action.HEAL_ASSISTANT"
+    const val ACTION_LAUNCH_CTS = "com.aikeybridge.action.LAUNCH_CTS"
     const val KEY_PAIRING_CODE_TEXT = "pairing_code"
 
     private const val SERVICE_TYPE_TLS_PAIRING = "_adb-tls-pairing._tcp"
@@ -378,11 +380,47 @@ object BuiltInWirelessAdb {
         }
     }
 
+    fun isOnWifi(context: Context): Boolean = runCatching {
+        val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    }.getOrDefault(false)
+
     /**
-     * Kết nối tới Gỡ lỗi không dây (nếu đang bật) và dựng [EngineDaemonMain] (`UID 2000`) lên RAM.
-     * Trả về `true` nếu [EngineBinderProvider.isAlive] đã nhận được Binder.
+     * Có đủ điều kiện tự bật Gỡ lỗi không dây giống Shizuku khi người dùng mở app trên Wi-Fi:
+     * đã ghép nối ít nhất 1 lần, đang có Wi-Fi và đã có quyền `WRITE_SECURE_SETTINGS`.
      */
-    suspend fun connectAndBootstrapDaemon(context: Context): Boolean = withContext(Dispatchers.IO) {
+    fun canAutoEnableWifiAdb(context: Context): Boolean =
+        isPaired(context) &&
+            isOnWifi(context) &&
+            com.aikeybridge.data.PermissionsReader.hasWriteSecureSettings(context)
+
+    /**
+     * Tự bật `adb_wifi_enabled = 1` trực tiếp từ UID app (qua `WRITE_SECURE_SETTINGS`) khi người dùng
+     * chủ động kết nối / mở app trên Wi-Fi — hoạt động ngay cả khi Tùy chọn nhà phát triển đang tắt (`dev=0`).
+     * Tuyệt đối KHÔNG gọi trong vòng lặp nền để tránh bung popup khi rời Wi-Fi.
+     */
+    private suspend fun tryAutoEnableWifiAdb(context: Context): Boolean {
+        if (!canAutoEnableWifiAdb(context)) return false
+        val enabled = runCatching {
+            Settings.Global.putInt(context.contentResolver, "adb_wifi_enabled", 1)
+        }.getOrDefault(false)
+        if (enabled) {
+            Diagnostics.info("adb", "Đã tự bật Gỡ lỗi không dây trên Wi-Fi bằng WRITE_SECURE_SETTINGS.")
+            delay(750)
+        }
+        return enabled
+    }
+
+    /**
+     * Kết nối tới Gỡ lỗi không dây (tự bật `adb_wifi_enabled=1` trên Wi-Fi nếu đã ghép nối & có
+     * `WRITE_SECURE_SETTINGS`, giống Shizuku) và dựng [EngineDaemonMain] (`UID 2000`) lên RAM.
+     */
+    suspend fun connectAndBootstrapDaemon(
+        context: Context,
+        allowAutoEnableWifiAdb: Boolean = true,
+    ): Boolean = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         if (EngineBinderProvider.isAlive(appContext)) return@withContext true
 
@@ -399,7 +437,7 @@ object BuiltInWirelessAdb {
         _state.update { it.copy(connecting = true) }
         try {
             val mgr = getManager(appContext)
-            val connected = ensureAdbConnected(appContext, mgr)
+            val connected = ensureAdbConnected(appContext, mgr, allowAutoEnableWifiAdb)
             if (!connected) {
                 return@withContext false
             }
@@ -443,11 +481,22 @@ object BuiltInWirelessAdb {
         execDirectOnAdb(mgr, command)
     }
 
-    private suspend fun ensureAdbConnected(context: Context, mgr: AbsAdbConnectionManager): Boolean {
+    private suspend fun ensureAdbConnected(
+        context: Context,
+        mgr: AbsAdbConnectionManager,
+        allowAutoEnableWifiAdb: Boolean = false,
+    ): Boolean {
         if (runCatching { mgr.isConnected }.getOrDefault(false)) return true
-        val wifiAdbOn = runCatching {
+        var wifiAdbOn = runCatching {
             Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) == 1
         }.getOrDefault(false)
+        if (!wifiAdbOn && !_state.value.pairingActive && allowAutoEnableWifiAdb) {
+            if (tryAutoEnableWifiAdb(context)) {
+                wifiAdbOn = runCatching {
+                    Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) == 1
+                }.getOrDefault(false)
+            }
+        }
         if (!wifiAdbOn && !_state.value.pairingActive) return false
 
         repeat(3) { attempt ->
@@ -1003,6 +1052,14 @@ class WirelessAdbPairingReceiver : BroadcastReceiver() {
             BuiltInWirelessAdb.ACTION_HEAL_ASSISTANT -> {
                 val targetId = intent.getStringExtra("target_id") ?: "gemini"
                 com.aikeybridge.data.PermissionsReader.applyAssistantSecureSettingsFromApp(context, targetId)
+            }
+            BuiltInWirelessAdb.ACTION_LAUNCH_CTS -> {
+                val appCtx = context.applicationContext
+                com.aikeybridge.data.PermissionsReader.applyAssistantSecureSettingsFromApp(appCtx, "google_cts")
+                val cts = com.aikeybridge.service.AssistOverlay.launchCircleToSearch(appCtx)
+                if (!cts.ok) {
+                    com.aikeybridge.service.AssistOverlay.launch(appCtx)
+                }
             }
             BuiltInWirelessAdb.ACTION_REPLY_PAIRING_CODE -> {
                 val results = RemoteInput.getResultsFromIntent(intent)

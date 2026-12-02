@@ -1,6 +1,7 @@
 package com.aikeybridge
 
 import android.app.Activity
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -21,20 +22,18 @@ import com.aikeybridge.service.AssistantLauncher
 class LaunchActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        @Suppress("DEPRECATION")
-        overridePendingTransition(0, 0)
+        disableTransitions()
         super.onCreate(savedInstanceState)
 
-        val delayMs = intent?.getLongExtra(EXTRA_DELAY_MS, 0L)?.coerceIn(0L, 1500L) ?: 0L
-        if (delayMs > 0L) {
-            Handler(Looper.getMainLooper()).postDelayed({
-                if (!isFinishing && !isDestroyed) {
-                    executeAndFinish()
-                }
-            }, delayMs)
-        } else {
-            executeAndFinish()
-        }
+        // Tránh gọi SearchManager.launchAssist + finish() ngay trong onCreate() khi cửa sổ vừa khởi tạo:
+        // trên Android 16 OriginOS sẽ làm AssistDataRequester treo đúng 3000ms chờ AssistStructure từ Activity đang tắt.
+        val requestedDelay = intent?.getLongExtra(EXTRA_DELAY_MS, 0L)?.coerceIn(0L, 1500L) ?: 0L
+        val effectiveDelay = if (requestedDelay > 0L) requestedDelay else 80L
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (!isFinishing && !isDestroyed) {
+                executeAndFinish()
+            }
+        }, effectiveDelay)
     }
 
     private fun executeAndFinish() {
@@ -133,8 +132,17 @@ class LaunchActivity : Activity() {
             }
         }
         finish()
-        @Suppress("DEPRECATION")
-        overridePendingTransition(0, 0)
+        disableTransitions()
+    }
+
+    private fun disableTransitions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+        }
     }
 
     companion object {
