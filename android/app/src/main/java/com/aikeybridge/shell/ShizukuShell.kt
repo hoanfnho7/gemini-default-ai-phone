@@ -111,8 +111,8 @@ class ShizukuShell(private val context: Context) : ShellRunner {
                 lastError = res
             }
             EngineBinderProvider.requestDaemonReconnect(context)
-            repeat(4) {
-                delay(45)
+            repeat(12) {
+                delay(100)
                 if (EngineBinderProvider.isAlive(context)) {
                     execViaEngineDaemon(command)?.let { res ->
                         if (res.exitCode >= 0) return res
@@ -185,7 +185,6 @@ class ShizukuShell(private val context: Context) : ShellRunner {
                 }
             } catch (_: Throwable) {
                 service = null
-                userServiceBlocked = true
             }
         }
         return null
@@ -207,29 +206,34 @@ class ShizukuShell(private val context: Context) : ShellRunner {
 
         return try {
             runCatching { process.outputStream.close() }
-            withTimeoutOrNull(COMMAND_TIMEOUT_MS) {
-                coroutineScope {
-                    val outDeferred = async(Dispatchers.IO) {
-                        runCatching { process.inputStream.bufferedReader().use { it.readText() } }.getOrDefault("")
-                    }
-                    val errDeferred = async(Dispatchers.IO) {
-                        runCatching { process.errorStream.bufferedReader().use { it.readText() } }.getOrDefault("")
-                    }
-                    val exit = process.waitFor()
-                    ShellResult(exit, outDeferred.await(), errDeferred.await())
+            coroutineScope {
+                val outDeferred = async(Dispatchers.IO) {
+                    runCatching { process.inputStream.bufferedReader().use { it.readText() } }.getOrDefault("")
                 }
-            } ?: run {
-                runCatching { process.destroy() }
-                ShellResult(-1, "", "Lệnh quá thời gian (${COMMAND_TIMEOUT_MS / 1000}s).")
+                val errDeferred = async(Dispatchers.IO) {
+                    runCatching { process.errorStream.bufferedReader().use { it.readText() } }.getOrDefault("")
+                }
+                val finished = withContext(Dispatchers.IO) {
+                    process.waitFor(COMMAND_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+                }
+                if (!finished) {
+                    runCatching { process.destroyForcibly() }
+                    outDeferred.cancel()
+                    errDeferred.cancel()
+                    ShellResult(-1, "", "Lệnh quá thời gian (${COMMAND_TIMEOUT_MS / 1000}s).")
+                } else {
+                    ShellResult(process.exitValue(), outDeferred.await(), errDeferred.await())
+                }
             }
         } catch (throwable: Throwable) {
-            runCatching { process.destroy() }
+            runCatching { process.destroyForcibly() }
             ShellResult(-1, "", throwable.message ?: throwable.toString())
         }
     }
 
     suspend fun ensureBound(): Boolean = mutex.withLock {
-        if (service != null) return@withLock true
+        if (service?.asBinder()?.pingBinder() == true) return@withLock true
+        service = null
         withTimeoutOrNull(BIND_TIMEOUT_MS) {
             suspendCancellableCoroutine { continuation ->
                 pending.set(continuation)

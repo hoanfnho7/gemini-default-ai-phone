@@ -21,16 +21,14 @@ data class VivoAppPerms(
     val readable: Boolean get() = autostart != null || lockScreen != null || bgPopup != null
     val googleAllGranted: Boolean?
         get() = when {
-            autostart != null && floating != null && lockScreen != null ->
-                autostart && floating && lockScreen
-            floating == false -> false
+            autostart == false || floating == false || lockScreen == false -> false
+            autostart == true && floating == true && lockScreen == true -> true
             else -> null
         }
     val geminiAllGranted: Boolean?
         get() = when {
-            autostart != null && floating != null && lockScreen != null && bgPopup != null ->
-                autostart && floating && lockScreen && bgPopup
-            floating == false -> false
+            autostart == false || floating == false || lockScreen == false || bgPopup == false -> false
+            autostart == true && floating == true && lockScreen == true && bgPopup == true -> true
             else -> null
         }
 
@@ -86,6 +84,8 @@ data class PermissionSnapshot(
     val geminiVivoDetail: VivoAppPerms = VivoAppPerms(),
     val googleVivoGranted: Boolean = false,
     val geminiVivoGranted: Boolean = false,
+    val selfVivoAutostart: Boolean? = null,
+    val selfAutostartGranted: Boolean = true,
     val autostartConfirmed: Boolean = false,
     val googleInstalled: Boolean = false,
     val geminiInstalled: Boolean = false,
@@ -110,9 +110,10 @@ data class PermissionSnapshot(
     val coreItems: List<Boolean>
         get() = listOf(
             googleVivoGranted && geminiVivoGranted,
+            selfAutostartGranted,
             bothBatteryUnrestricted,
             assistantDefault && screenContextEnabled,
-            googleInstalled && targetInstalled,
+            googleInstalled && geminiInstalled,
         )
     val coreGrantedCount: Int get() = coreItems.count { it }
     val coreTotalCount: Int get() = coreItems.size
@@ -128,10 +129,15 @@ object PermissionsReader {
     private var cachedGeminiVivo: VivoAppPerms? = null
 
     @Volatile
+    private var cachedSelfAutostart: Boolean? = null
+
+    @Volatile
     private var lastVivoShellQueryAt: Long = 0L
 
     fun shouldQueryVivoShell(now: Long = System.currentTimeMillis()): Boolean {
-        val allGranted = cachedGoogleVivo?.googleAllGranted == true && cachedGeminiVivo?.geminiAllGranted == true
+        val allGranted = cachedGoogleVivo?.googleAllGranted == true &&
+            cachedGeminiVivo?.geminiAllGranted == true &&
+            cachedSelfAutostart == true
         val minIntervalMs = if (allGranted) 60_000L else 15_000L
         return now - lastVivoShellQueryAt >= minIntervalMs
     }
@@ -141,7 +147,7 @@ object PermissionsReader {
     }
 
     const val VIVO_QUERY_CMD: String =
-        "content query --uri content://com.vivo.permissionmanager.provider.permission/bg_start_up_apps --projection pkgname:currentstate 2>/dev/null | grep -E 'googlequicksearchbox|apps\\.bard' | sed 's/^/AUTO:/'; " +
+        "content query --uri content://com.vivo.permissionmanager.provider.permission/bg_start_up_apps --projection pkgname:currentstate 2>/dev/null | grep -E 'googlequicksearchbox|apps\\.bard|com\\.aikeybridge' | sed 's/^/AUTO:/'; " +
             "content query --uri content://com.vivo.permissionmanager.provider.permission/float_window_apps --projection pkgname:currentmode 2>/dev/null | grep -E 'googlequicksearchbox|apps\\.bard' | sed 's/^/FLOAT:/'; " +
             "content query --uri content://com.vivo.permissionmanager.provider.permission/control_locked_screen_action --projection pkgname:currentstate 2>/dev/null | grep -E 'googlequicksearchbox|apps\\.bard' | sed 's/^/LOCK:/'; " +
             "content query --uri content://com.vivo.permissionmanager.provider.permission/start_bg_activity --projection pkgname:currentstate 2>/dev/null | grep -E 'googlequicksearchbox|apps\\.bard' | sed 's/^/BG:/'"
@@ -156,15 +162,19 @@ object PermissionsReader {
         var bFloat: Boolean? = null
         var bLock: Boolean? = null
         var bBg: Boolean? = null
+        var selfAuto: Boolean? = null
+        val selfPkg = context.packageName
 
         output.lineSequence().forEach { line ->
             val isGoogle = line.contains(GOOGLE_PACKAGE)
             val isGemini = line.contains(GEMINI_PACKAGE)
+            val isSelf = line.contains(selfPkg)
             val granted = line.contains("currentstate=0") || line.contains("currentmode=0")
             when {
                 line.startsWith("AUTO:") -> {
                     if (isGoogle) gAuto = granted
                     if (isGemini) bAuto = granted
+                    if (isSelf) selfAuto = granted
                 }
                 line.startsWith("FLOAT:") -> {
                     if (isGoogle) gFloat = granted
@@ -181,19 +191,20 @@ object PermissionsReader {
         }
         val newG = VivoAppPerms(autostart = gAuto, floating = gFloat, lockScreen = gLock, bgPopup = null)
         val newB = VivoAppPerms(autostart = bAuto, floating = bFloat, lockScreen = bLock, bgPopup = bBg)
-        val changed = newG != cachedGoogleVivo || newB != cachedGeminiVivo
+        val changed = newG != cachedGoogleVivo || newB != cachedGeminiVivo || selfAuto != cachedSelfAutostart
         if (newG.readable) cachedGoogleVivo = newG
         if (newB.readable) cachedGeminiVivo = newB
-        if (newG.readable || newB.readable) {
-            saveVivoCache(context, newG, newB)
+        if (selfAuto != null) cachedSelfAutostart = selfAuto
+        if (newG.readable || newB.readable || selfAuto != null) {
+            saveVivoCache(context, newG, newB, selfAuto)
         }
         return changed
     }
 
     private fun loadVivoCache(context: Context) {
-        if (cachedGoogleVivo != null || cachedGeminiVivo != null) return
+        if (cachedGoogleVivo != null || cachedGeminiVivo != null || cachedSelfAutostart != null) return
         val prefs = context.getSharedPreferences("vivo_perm_cache", Context.MODE_PRIVATE)
-        if (!prefs.contains("g_auto")) return
+        if (!prefs.contains("g_auto") && !prefs.contains("self_auto")) return
         fun getBoolOrNull(key: String): Boolean? =
             if (prefs.contains(key)) prefs.getBoolean(key, false) else null
         cachedGoogleVivo = VivoAppPerms(
@@ -207,9 +218,10 @@ object PermissionsReader {
             lockScreen = getBoolOrNull("b_lock"),
             bgPopup = getBoolOrNull("b_bg"),
         )
+        cachedSelfAutostart = getBoolOrNull("self_auto")
     }
 
-    private fun saveVivoCache(context: Context, g: VivoAppPerms, b: VivoAppPerms) {
+    private fun saveVivoCache(context: Context, g: VivoAppPerms, b: VivoAppPerms, selfAuto: Boolean?) {
         val prefs = context.getSharedPreferences("vivo_perm_cache", Context.MODE_PRIVATE)
         prefs.edit().apply {
             g.autostart?.let { putBoolean("g_auto", it) }
@@ -219,6 +231,7 @@ object PermissionsReader {
             b.floating?.let { putBoolean("b_float", it) }
             b.lockScreen?.let { putBoolean("b_lock", it) }
             b.bgPopup?.let { putBoolean("b_bg", it) }
+            selfAuto?.let { putBoolean("self_auto", it) }
             apply()
         }
     }
@@ -246,9 +259,13 @@ object PermissionsReader {
 
         val directG = queryVivoDetail(context, GOOGLE_PACKAGE, includeBgPopup = false)
         val directB = queryVivoDetail(context, GEMINI_PACKAGE, includeBgPopup = true)
+        val directSelfAuto = runCatching {
+            queryVivoTable(context, "bg_start_up_apps", "currentstate", context.packageName)?.let { it == 0 }
+        }.getOrNull()
 
         val baseG = if (directG.readable) directG else (cachedGoogleVivo ?: VivoAppPerms())
         val baseB = if (directB.readable) directB else (cachedGeminiVivo ?: VivoAppPerms())
+        val selfAuto = directSelfAuto ?: cachedSelfAutostart
 
         // FloatWindowUtil.b của Vivo dùng AppOps OP_SYSTEM_ALERT_WINDOW == MODE_ALLOWED làm nguồn chuẩn
         // và tự đồng bộ sang bảng float_window_apps mỗi khi mở SoftPermissionDetailActivity.
@@ -261,7 +278,9 @@ object PermissionsReader {
             ?: (settings.manualAutostart || googleOverlay == true)
         val geminiVivoOk = geminiVivoDetail.geminiAllGranted
             ?: (settings.manualAutostart || geminiOverlay == true)
-        val autostartOk = googleVivoOk && geminiVivoOk
+        val hasVivoPermMgr = isInstalled(context, "com.vivo.permissionmanager")
+        val selfAutoOk = selfAuto ?: (!hasVivoPermMgr || settings.manualAutostart)
+        val autostartOk = googleVivoOk && geminiVivoOk && selfAutoOk
 
         val devOpts = runCatching {
             Settings.Global.getInt(resolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) == 1
@@ -274,9 +293,6 @@ object PermissionsReader {
         }.getOrDefault(false)
 
         val engineAlive = EngineBinderProvider.isAlive(context)
-        if (!engineAlive) {
-            EngineBinderProvider.requestDaemonReconnect(context)
-        }
         val rawShizukuInstalled = isInstalled(context, SHIZUKU_PACKAGE)
         val rawShizukuRunning = shizukuRunning()
         val rawShizukuGranted = shizukuGranted()
@@ -309,6 +325,8 @@ object PermissionsReader {
             geminiVivoDetail = geminiVivoDetail,
             googleVivoGranted = googleVivoOk,
             geminiVivoGranted = geminiVivoOk,
+            selfVivoAutostart = selfAuto,
+            selfAutostartGranted = selfAutoOk,
             autostartConfirmed = autostartOk,
             googleInstalled = isInstalled(context, GOOGLE_PACKAGE),
             geminiInstalled = isInstalled(context, GEMINI_PACKAGE),
@@ -421,8 +439,22 @@ object PermissionsReader {
     fun lockDeveloperModeFromApp(context: Context): Boolean = runCatching {
         if (!hasWriteSecureSettings(context)) return false
         val resolver = context.contentResolver
-        Settings.Global.putInt(resolver, Settings.Global.ADB_ENABLED, 0)
-        Settings.Global.putInt(resolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0)
+        val adbOff = Settings.Global.putInt(resolver, Settings.Global.ADB_ENABLED, 0)
+        val devOff = Settings.Global.putInt(resolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0)
+        adbOff && devOff
+    }.getOrDefault(false)
+
+    /**
+     * Chế độ Ngân hàng / VNeID: tắt sạch cả 3 khóa (`adb_enabled=0`, `adb_wifi_enabled=0`,
+     * `development_settings_enabled=0`) trực tiếp từ UID ứng dụng qua `WRITE_SECURE_SETTINGS`.
+     */
+    fun lockAllDebugFromApp(context: Context): Boolean = runCatching {
+        if (!hasWriteSecureSettings(context)) return false
+        val resolver = context.contentResolver
+        val adbOff = Settings.Global.putInt(resolver, Settings.Global.ADB_ENABLED, 0)
+        val wifiOff = Settings.Global.putInt(resolver, "adb_wifi_enabled", 0)
+        val devOff = Settings.Global.putInt(resolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0)
+        adbOff && wifiOff && devOff
     }.getOrDefault(false)
 
     /**

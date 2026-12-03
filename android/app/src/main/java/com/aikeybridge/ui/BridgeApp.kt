@@ -73,6 +73,7 @@ fun BridgeApp(viewModel: AppViewModel) {
     val apps by viewModel.apps.collectAsStateWithLifecycle()
     val logSniff by viewModel.logSniffer.collectAsStateWithLifecycle()
     val scriptStatus by viewModel.script.collectAsStateWithLifecycle()
+    val wirelessAdb by viewModel.wirelessAdb.collectAsStateWithLifecycle()
     val logAccess by viewModel.logAccess.collectAsStateWithLifecycle()
     val message by viewModel.message.collectAsStateWithLifecycle()
     val exportFile by viewModel.exportFile.collectAsStateWithLifecycle()
@@ -162,6 +163,7 @@ fun BridgeApp(viewModel: AppViewModel) {
                         onSetShellBackend = viewModel::setShellBackend,
                         onStartAndLock = { viewModel.startScript(autoLockDevMode = true) },
                         onLockDevMode = viewModel::lockDeveloperMode,
+                        onEnableBankMode = viewModel::enableBankMode,
                         onStartWirelessPairing = viewModel::startWirelessPairing,
                         onMessage = viewModel::showMessage,
                     )
@@ -186,6 +188,7 @@ fun BridgeApp(viewModel: AppViewModel) {
                         onConnectShizuku = viewModel::connectOrOpenShizuku,
                         onStartWirelessPairing = viewModel::startWirelessPairing,
                         onLockDevMode = viewModel::lockDeveloperMode,
+                        onEnableBankMode = viewModel::enableBankMode,
                     )
                     Overlay.SETUP.name -> SetupScreen(
                         config = config,
@@ -322,12 +325,14 @@ fun BridgeApp(viewModel: AppViewModel) {
                         onOpenProfiles = { push(Overlay.PROFILES) },
                         onOpenScript = { push(Overlay.SCRIPT) },
                         scriptStatus = scriptStatus,
+                        wirelessAdb = wirelessAdb,
                         scriptStartedThisBoot = viewModel.scriptStartedThisBoot,
                         onCheckScript = viewModel::checkScript,
                         onStartScript = { viewModel.startScript(autoLockDevMode = false) },
                         onStartAndLock = { viewModel.startScript(autoLockDevMode = true) },
                         onStopScript = viewModel::stopScript,
                         onLockDevMode = viewModel::lockDeveloperMode,
+                        onEnableBankMode = viewModel::enableBankMode,
                         onRequestShizuku = viewModel::requestShizukuPermission,
                         onConnectShizuku = viewModel::connectOrOpenShizuku,
                         onConnectBuiltInEngine = viewModel::connectBuiltInEngine,

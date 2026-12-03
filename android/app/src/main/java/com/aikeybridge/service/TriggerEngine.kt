@@ -194,27 +194,38 @@ class TriggerEngine(
             return FlowOutcome(res.ok, res.detail)
         }
 
-        // Lớp phủ nổi chỉ gọi được bằng phím trợ lý từ shell, và chỉ an toàn khi Google là trợ lý
-        // mặc định — nếu không, phím đó sẽ mở lại trợ lý gốc.
+        // Lớp phủ nổi chỉ gọi được bằng phím trợ lý từ shell hoặc AssistOverlay, và chỉ an toàn khi Google là trợ lý
+        // mặc định — tuyệt đối không fallback sang mở app Gemini toàn màn hình.
+        val overlayOnly = target.overlayNeedsDefaultAssistant
         val overlayReady = target.shellKeyevent != null && shizukuGranted() &&
-            (!target.overlayNeedsDefaultAssistant || PermissionsReader.googleAssistantDefault(service))
+            (!overlayOnly || PermissionsReader.googleAssistantDefault(service))
         var usedOverlay = overlayReady && tryShellVoice(config, wake = needsActivity)
-        var launched = usedOverlay || launchDirect(target, needsActivity)
+        var launched = if (overlayOnly) {
+            if (usedOverlay) {
+                true
+            } else {
+                val assist = AssistOverlay.launch(service)
+                if (assist.ok) usedOverlay = true
+                assist.ok
+            }
+        } else {
+            usedOverlay || launchDirect(target, needsActivity)
+        }
         if (!launched) {
             RuntimeStatus.setState(RedirectState.FAILED)
-            return FlowOutcome(false, "không mở được ${target.displayName}")
+            return FlowOutcome(false, "không mở được lớp phủ ${target.displayName}")
         }
 
         RuntimeStatus.setState(RedirectState.WAITING)
         var appeared = waitForTarget(config, config.micTimeoutMs)
-        if (!appeared && usedOverlay) {
+        if (!appeared && usedOverlay && !overlayOnly) {
             Diagnostics.warn("wait", "Lớp phủ không hiện — mở thẳng app ${target.displayName}.")
             RuntimeStatus.setState(RedirectState.LAUNCHING)
             usedOverlay = false
             launched = launchDirect(target, needsActivity)
             if (launched) appeared = waitForTarget(config, config.micTimeoutMs)
         }
-        if (!appeared && !usedOverlay && shizukuGranted() && tryShellPackage(target, wake = needsActivity)) {
+        if (!appeared && !usedOverlay && !overlayOnly && shizukuGranted() && tryShellPackage(target, wake = needsActivity)) {
             Diagnostics.info("launch", "Mở ${target.displayName} qua quyền shell (vượt chặn chạy nền của ROM).")
             appeared = waitForTarget(config, config.micTimeoutMs)
         }

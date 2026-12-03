@@ -1,7 +1,5 @@
 package com.aikeybridge.service
 
-import android.accessibilityservice.AccessibilityService
-import android.accessibilityservice.GestureDescription
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.AnimatorSet
@@ -9,26 +7,23 @@ import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Xml
-import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.view.accessibility.AccessibilityNodeInfo
 import android.view.animation.PathInterpolator
 import com.aikeybridge.shell.ShizukuShell
 import java.io.StringReader
+import java.lang.ref.WeakReference
 import java.text.Normalizer
 import kotlin.math.abs
 import kotlin.math.min
@@ -41,7 +36,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.xmlpull.v1.XmlPullParser
-import rikka.shizuku.Shizuku
 
 /**
  * Tự động cuộn tới mục cần cài đặt và phát hiệu ứng sáng dòng mặc định của hệ điều hành Vivo OriginOS
@@ -55,21 +49,22 @@ object SettingsGuideHelper {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var activeJob: Job? = null
-    private var activeOverlay: OverlayHolder? = null
 
     @Volatile
-    internal var activeActivity: SettingsSpotlightActivity? = null
+    private var activeActivityRef: WeakReference<SettingsSpotlightActivity>? = null
 
     @Volatile
     internal var currentTarget: RowTarget? = null
 
-    @Volatile
-    private var shellRunner: ShizukuShell? = null
+    internal fun attachActivity(activity: SettingsSpotlightActivity) {
+        activeActivityRef = WeakReference(activity)
+    }
 
-    private fun shell(context: Context): ShizukuShell =
-        shellRunner ?: synchronized(this) {
-            shellRunner ?: ShizukuShell(context.applicationContext).also { shellRunner = it }
+    internal fun detachActivity(activity: SettingsSpotlightActivity) {
+        if (activeActivityRef?.get() === activity) {
+            activeActivityRef = null
         }
+    }
 
     private fun isShizukuReady(): Boolean = ShizukuShell.isEngineOrShizukuReady()
 
@@ -80,27 +75,19 @@ object SettingsGuideHelper {
         val isChecked: Boolean = false,
     )
 
-    private data class OverlayHolder(
-        val windowManager: WindowManager,
-        val view: VivoOsRowHighlightView,
-    )
-
     fun dismiss() {
         activeJob?.cancel()
         activeJob = null
+        currentTarget = null
         removeOverlayNow()
     }
 
     private fun removeOverlayNow() {
-        val act = activeActivity
+        val act = activeActivityRef?.get()
+        activeActivityRef = null
         if (act != null) {
-            activeActivity = null
             runCatching { act.dismissSilently() }
         }
-        val holder = activeOverlay ?: return
-        activeOverlay = null
-        runCatching { holder.view.stopAnimation() }
-        runCatching { holder.windowManager.removeViewImmediate(holder.view) }
     }
 
     internal fun forwardTouchTap(context: Context, x: Int, y: Int) {
@@ -108,7 +95,12 @@ object SettingsGuideHelper {
         val appContext = context.applicationContext
         scope.launch(Dispatchers.IO) {
             delay(55)
-            shell(appContext).exec("input tap $x $y")
+            val sh = ShizukuShell(appContext)
+            try {
+                sh.exec("input tap $x $y")
+            } finally {
+                sh.close()
+            }
         }
     }
 
@@ -123,98 +115,94 @@ object SettingsGuideHelper {
         val appContext = context.applicationContext
         dismiss()
         activeJob = scope.launch {
-            val shizuku = shell(appContext)
-            ensureOverlayPermission(appContext, shizuku)
-            val defaultMinY = (appContext.resources.displayMetrics.heightPixels * 0.11f).toInt()
+            val shizuku = ShizukuShell(appContext)
+            try {
+                ensureOverlayPermission(appContext, shizuku)
+                val defaultMinY = (appContext.resources.displayMetrics.heightPixels * 0.11f).toInt()
 
-            // 1. Chờ trang Chi tiết mức sử dụng pin mở lên rồi cuộn xuống cuối trang
-            delay(320)
-            scrollDown(appContext, shizuku)
-            delay(180)
+                // 1. Chờ trang Chi tiết mức sử dụng pin mở lên rồi cuộn xuống cuối trang
+                delay(320)
+                scrollDown(appContext, shizuku)
+                delay(180)
 
-            // 2. Tìm động dòng "Kiểm soát pin dưới nền" trên màn hình hiện tại (không dùng tọa độ cứng)
-            val row1 = findRowBoundsDynamic(
-                shizuku = shizuku,
-                resourceIds = listOf("background_power_manage_content"),
-                texts = listOf("Kiểm soát pin dưới nền", "Background power"),
-                minY = defaultMinY,
-                preferFastActivityDump = true,
-                scrolledToBottom = true,
-            )
-            if (row1 != null) {
-                playOsNativeHighlight(appContext, row1)
-            }
+                // 2. Tìm động dòng "Kiểm soát pin dưới nền" trên màn hình hiện tại (không dùng tọa độ cứng)
+                val row1 = findRowBoundsDynamic(
+                    shizuku = shizuku,
+                    resourceIds = listOf("background_power_manage_content"),
+                    texts = listOf("Kiểm soát pin dưới nền", "Background power"),
+                    minY = defaultMinY,
+                    preferFastActivityDump = true,
+                    scrolledToBottom = true,
+                )
+                if (row1 != null) {
+                    playOsNativeHighlight(appContext, row1)
+                }
 
-            // 3. Chờ người dùng chạm vào "Kiểm soát pin dưới nền" để mở màn 2 (ExcessivePowerDescriptionActivity)
-            val waitStart = System.currentTimeMillis()
-            var enteredScreen2 = false
-            while (isActive && System.currentTimeMillis() - waitStart < 8000L) {
-                if (isShizukuReady()) {
-                    val focus = withContext(Dispatchers.IO) {
-                        shizuku.exec("dumpsys window | grep mCurrentFocus").stdout
-                    }
-                    if (focus.contains("ExcessivePowerDescriptionActivity")) {
-                        enteredScreen2 = true
-                        break
-                    } else if (focus.contains("mCurrentFocus=") &&
-                        !focus.contains("com.iqoo.powersaving") &&
-                        !focus.contains("aikeybridge") &&
-                        !focus.contains("null")
-                    ) {
-                        removeOverlayNow()
+                // 3. Chờ người dùng chạm vào "Kiểm soát pin dưới nền" để mở màn 2 (ExcessivePowerDescriptionActivity)
+                val waitStart = System.currentTimeMillis()
+                var enteredScreen2 = false
+                while (isActive && System.currentTimeMillis() - waitStart < 8000L) {
+                    if (isShizukuReady()) {
+                        val focus = withContext(Dispatchers.IO) {
+                            shizuku.exec("dumpsys window | grep mCurrentFocus").stdout
+                        }
+                        if (focus.contains("ExcessivePowerDescriptionActivity")) {
+                            enteredScreen2 = true
+                            break
+                        } else if (focus.contains("mCurrentFocus=") &&
+                            !focus.contains("com.iqoo.powersaving") &&
+                            !focus.contains("aikeybridge") &&
+                            !focus.contains("null")
+                        ) {
+                            removeOverlayNow()
+                            return@launch
+                        }
+                    } else {
                         return@launch
                     }
-                } else {
-                    val row2Check = findRowViaAccessibility(
-                        resourceIds = listOf("id/all_opt", "vos_control_opt"),
-                        texts = listOf("Cho phép sử dụng pin ngầm", "Allow background power"),
-                        minY = defaultMinY,
-                    )
-                    if (row2Check != null) {
-                        enteredScreen2 = true
-                        break
-                    }
+                    delay(140)
                 }
-                delay(140)
-            }
 
-            if (!enteredScreen2) return@launch
+                if (!enteredScreen2) return@launch
 
-            // 4. Màn 2 mở lên: tìm động dòng "Cho phép sử dụng pin ngầm" (`all_opt`) và nháy sáng kiểu mặc định OS
-            removeOverlayNow()
-            delay(180)
-            val row2 = findRowBoundsDynamic(
-                shizuku = shizuku,
-                resourceIds = listOf("id/all_opt", "vos_control_opt"),
-                texts = listOf("Cho phép sử dụng pin ngầm", "Allow background power", "High background power"),
-                minY = defaultMinY,
-                preferFastActivityDump = true,
-            )
-            if (row2 != null) {
-                playOsNativeHighlight(appContext, row2)
-            }
+                // 4. Màn 2 mở lên: tìm động dòng "Cho phép sử dụng pin ngầm" (`all_opt`) và nháy sáng kiểu mặc định OS
+                removeOverlayNow()
+                delay(180)
+                val row2 = findRowBoundsDynamic(
+                    shizuku = shizuku,
+                    resourceIds = listOf("id/all_opt", "vos_control_opt"),
+                    texts = listOf("Cho phép sử dụng pin ngầm", "Allow background power", "High background power"),
+                    minY = defaultMinY,
+                    preferFastActivityDump = true,
+                )
+                if (row2 != null) {
+                    playOsNativeHighlight(appContext, row2)
+                }
 
-            // Đồng bộ trạng thái khi người dùng ở màn 2
-            val step2Start = System.currentTimeMillis()
-            while (isActive && System.currentTimeMillis() - step2Start < 6000L) {
-                if (isShizukuReady()) {
-                    val focus = withContext(Dispatchers.IO) {
-                        shizuku.exec("dumpsys window | grep mCurrentFocus").stdout
-                    }
-                    if (focus.contains("mCurrentFocus=") &&
-                        !focus.contains("ExcessivePowerDescriptionActivity") &&
-                        !focus.contains("aikeybridge") &&
-                        !focus.contains("null")
-                    ) {
-                        if (!targetPackage.isNullOrBlank()) {
-                            withContext(Dispatchers.IO) {
-                                shizuku.exec("cmd deviceidle whitelist +$targetPackage")
-                            }
+                // Đồng bộ trạng thái khi người dùng ở màn 2
+                val step2Start = System.currentTimeMillis()
+                while (isActive && System.currentTimeMillis() - step2Start < 6000L) {
+                    if (isShizukuReady()) {
+                        val focus = withContext(Dispatchers.IO) {
+                            shizuku.exec("dumpsys window | grep mCurrentFocus").stdout
                         }
-                        break
+                        if (focus.contains("mCurrentFocus=") &&
+                            !focus.contains("ExcessivePowerDescriptionActivity") &&
+                            !focus.contains("aikeybridge") &&
+                            !focus.contains("null")
+                        ) {
+                            if (!targetPackage.isNullOrBlank()) {
+                                withContext(Dispatchers.IO) {
+                                    shizuku.exec("cmd deviceidle whitelist +$targetPackage")
+                                }
+                            }
+                            break
+                        }
                     }
+                    delay(200)
                 }
-                delay(200)
+            } finally {
+                shizuku.close()
             }
         }
     }
@@ -230,34 +218,13 @@ object SettingsGuideHelper {
         val appContext = context.applicationContext
         dismiss()
         activeJob = scope.launch {
-            val shizuku = shell(appContext)
-            ensureOverlayPermission(appContext, shizuku)
-            val defaultMinY = (appContext.resources.displayMetrics.heightPixels * 0.11f).toInt()
+            val shizuku = ShizukuShell(appContext)
+            try {
+                ensureOverlayPermission(appContext, shizuku)
+                val defaultMinY = (appContext.resources.displayMetrics.heightPixels * 0.11f).toInt()
 
-            delay(420)
-            if (assistantAlreadySelected) {
-                val contextRow = findRowBoundsDynamic(
-                    shizuku = shizuku,
-                    resourceIds = listOf("switchWidget"),
-                    texts = listOf("Dùng dữ liệu của màn hình và ứng dụng", "Dùng dữ liệu của màn hình", "Use text from screen"),
-                    minY = defaultMinY,
-                )
-                if (contextRow != null) {
-                    playOsNativeHighlight(appContext, contextRow)
-                }
-                return@launch
-            }
-
-            val googleRow = findRowBoundsDynamic(
-                shizuku = shizuku,
-                resourceIds = emptyList(),
-                texts = listOf("Google"),
-                minY = defaultMinY,
-            )
-            if (googleRow != null) {
-                playOsNativeHighlight(appContext, googleRow)
-                if (googleRow.isChecked) {
-                    delay(1550)
+                delay(420)
+                if (assistantAlreadySelected) {
                     val contextRow = findRowBoundsDynamic(
                         shizuku = shizuku,
                         resourceIds = listOf("switchWidget"),
@@ -267,32 +234,57 @@ object SettingsGuideHelper {
                     if (contextRow != null) {
                         playOsNativeHighlight(appContext, contextRow)
                     }
-                } else {
-                    // Chờ người dùng chấm chọn "Google", sau đó nháy sáng tiếp công tắc "Dùng dữ liệu của màn hình"
-                    val waitStart = System.currentTimeMillis()
-                    while (isActive && System.currentTimeMillis() - waitStart < 8000L) {
-                        delay(350)
-                        val updatedGoogle = findRowBoundsDynamic(
+                    return@launch
+                }
+
+                val googleRow = findRowBoundsDynamic(
+                    shizuku = shizuku,
+                    resourceIds = emptyList(),
+                    texts = listOf("Google"),
+                    minY = defaultMinY,
+                )
+                if (googleRow != null) {
+                    playOsNativeHighlight(appContext, googleRow)
+                    if (googleRow.isChecked) {
+                        delay(1550)
+                        val contextRow = findRowBoundsDynamic(
                             shizuku = shizuku,
-                            resourceIds = emptyList(),
-                            texts = listOf("Google"),
+                            resourceIds = listOf("switchWidget"),
+                            texts = listOf("Dùng dữ liệu của màn hình và ứng dụng", "Dùng dữ liệu của màn hình", "Use text from screen"),
                             minY = defaultMinY,
-                        ) ?: break
-                        if (updatedGoogle.isChecked) {
-                            delay(180)
-                            val contextRow = findRowBoundsDynamic(
+                        )
+                        if (contextRow != null) {
+                            playOsNativeHighlight(appContext, contextRow)
+                        }
+                    } else {
+                        // Chờ người dùng chấm chọn "Google", sau đó nháy sáng tiếp công tắc "Dùng dữ liệu của màn hình"
+                        val waitStart = System.currentTimeMillis()
+                        while (isActive && System.currentTimeMillis() - waitStart < 8000L) {
+                            delay(350)
+                            val updatedGoogle = findRowBoundsDynamic(
                                 shizuku = shizuku,
-                                resourceIds = listOf("switchWidget"),
-                                texts = listOf("Dùng dữ liệu của màn hình và ứng dụng", "Dùng dữ liệu của màn hình", "Use text from screen"),
+                                resourceIds = emptyList(),
+                                texts = listOf("Google"),
                                 minY = defaultMinY,
-                            )
-                            if (contextRow != null) {
-                                playOsNativeHighlight(appContext, contextRow)
+                            ) ?: break
+                            if (updatedGoogle.isChecked) {
+                                delay(180)
+                                val contextRow = findRowBoundsDynamic(
+                                    shizuku = shizuku,
+                                    resourceIds = listOf("switchWidget"),
+                                    texts = listOf("Dùng dữ liệu của màn hình và ứng dụng", "Dùng dữ liệu của màn hình", "Use text from screen"),
+                                    minY = defaultMinY,
+                                )
+                                if (contextRow != null) {
+                                    playOsNativeHighlight(appContext, contextRow)
+                                }
+                                break
                             }
-                            break
                         }
                     }
                 }
+            } finally {
+                shizuku.close()
             }
         }
     }
@@ -310,124 +302,128 @@ object SettingsGuideHelper {
         val appContext = context.applicationContext
         dismiss()
         activeJob = scope.launch {
-            val shizuku = shell(appContext)
-            ensureOverlayPermission(appContext, shizuku)
-            val dm = appContext.resources.displayMetrics
-            val defaultMinY = (dm.heightPixels * 0.11f).toInt()
+            val shizuku = ShizukuShell(appContext)
+            try {
+                ensureOverlayPermission(appContext, shizuku)
+                val dm = appContext.resources.displayMetrics
+                val defaultMinY = (dm.heightPixels * 0.11f).toInt()
 
-            delay(480)
-            var lastStage = -1
-            val startTime = System.currentTimeMillis()
-            while (isActive && System.currentTimeMillis() - startTime < 22000L) {
-                if (isShizukuReady()) {
-                    val focus = withContext(Dispatchers.IO) {
-                        shizuku.exec("dumpsys window | grep mCurrentFocus").stdout
+                delay(480)
+                var lastStage = -1
+                val startTime = System.currentTimeMillis()
+                while (isActive && System.currentTimeMillis() - startTime < 22000L) {
+                    if (isShizukuReady()) {
+                        val focus = withContext(Dispatchers.IO) {
+                            shizuku.exec("dumpsys window | grep mCurrentFocus").stdout
+                        }
+                        if (focus.contains("mCurrentFocus=") &&
+                            !focus.contains("googlequicksearchbox") &&
+                            !focus.contains("apps.bard") &&
+                            !focus.contains("aikeybridge") &&
+                            !focus.contains("null")
+                        ) {
+                            removeOverlayNow()
+                            return@launch
+                        }
                     }
-                    if (focus.contains("mCurrentFocus=") &&
-                        !focus.contains("googlequicksearchbox") &&
-                        !focus.contains("apps.bard") &&
-                        !focus.contains("aikeybridge") &&
-                        !focus.contains("null")
-                    ) {
-                        removeOverlayNow()
+
+                    // Kiểm tra từ bước sâu nhất ngược về bước đầu
+                    val lockToggle = findRowBoundsDynamic(
+                        shizuku = shizuku,
+                        resourceIds = emptyList(),
+                        texts = listOf("Dùng Gemini mà không cần mở khoá", "Dùng Gemini mà không cần mở khóa", "Use Gemini without unlocking"),
+                        minY = defaultMinY,
+                    )
+                    if (lockToggle != null) {
+                        if (lastStage != 4) {
+                            playOsNativeHighlight(appContext, lockToggle)
+                            lastStage = 4
+                        }
                         return@launch
                     }
-                }
 
-                // Kiểm tra từ bước sâu nhất ngược về bước đầu
-                val lockToggle = findRowBoundsDynamic(
-                    shizuku = shizuku,
-                    resourceIds = emptyList(),
-                    texts = listOf("Dùng Gemini mà không cần mở khoá", "Dùng Gemini mà không cần mở khóa", "Use Gemini without unlocking"),
-                    minY = defaultMinY,
-                )
-                if (lockToggle != null) {
-                    if (lastStage != 4) {
-                        playOsNativeHighlight(appContext, lockToggle)
-                        lastStage = 4
-                    }
-                    return@launch
-                }
-
-                val lockMenuRow = findRowBoundsDynamic(
-                    shizuku = shizuku,
-                    resourceIds = emptyList(),
-                    texts = listOf("Gemini trên màn hình khoá", "Gemini trên màn hình khóa", "Gemini on lock screen"),
-                    minY = defaultMinY,
-                )
-                if (lockMenuRow != null) {
-                    if (lastStage != 3) {
-                        playOsNativeHighlight(appContext, lockMenuRow)
-                        lastStage = 3
-                    }
-                    delay(350)
-                    continue
-                }
-
-                val settingsHeader = findRowBoundsDynamic(
-                    shizuku = shizuku,
-                    resourceIds = listOf("assistant_robin_settings_page"),
-                    texts = listOf("Quản lý tài khoản", "Lựa chọn ưu tiên", "Điều khiển thiết bị", "Device control"),
-                    minY = defaultMinY,
-                )
-                if (settingsHeader != null) {
-                    if (lastStage != 2) {
-                        removeOverlayNow()
-                        scrollDown(appContext, shizuku)
-                        delay(280)
-                        val deviceControlRow = findRowBoundsDynamic(
-                            shizuku = shizuku,
-                            resourceIds = emptyList(),
-                            texts = listOf("Điều khiển thiết bị", "Device control"),
-                            minY = defaultMinY,
-                        )
-                        if (deviceControlRow != null) {
-                            playOsNativeHighlight(appContext, deviceControlRow)
-                            lastStage = 2
-                        }
-                    }
-                    delay(350)
-                    continue
-                }
-
-                val avatarMenu = findRowBoundsDynamic(
-                    shizuku = shizuku,
-                    resourceIds = listOf("og_bento_menu_content_container"),
-                    texts = listOf("Quản lý Tài khoản Google", "Manage your Google Account"),
-                    minY = defaultMinY,
-                )
-                if (avatarMenu != null) {
-                    if (lastStage != 1) {
-                        val settingsRow = findRowBoundsDynamic(
-                            shizuku = shizuku,
-                            resourceIds = emptyList(),
-                            texts = listOf("Cài đặt", "Settings"),
-                            minY = defaultMinY,
-                        )
-                        if (settingsRow != null) {
-                            playOsNativeHighlight(appContext, settingsRow)
-                            lastStage = 1
-                        }
-                    }
-                    delay(350)
-                    continue
-                }
-
-                if (lastStage == -1) {
-                    val avatarBtn = findRowBoundsDynamic(
+                    val lockMenuRow = findRowBoundsDynamic(
                         shizuku = shizuku,
-                        resourceIds = listOf("og_apd_internal_image_view", "og_apd_ring_view"),
-                        texts = listOf("Tài khoản Google", "Google Account", "Đã đăng nhập"),
-                        minY = (dm.heightPixels * 0.04f).toInt(),
-                        allowToolbarArea = true,
+                        resourceIds = emptyList(),
+                        texts = listOf("Gemini trên màn hình khoá", "Gemini trên màn hình khóa", "Gemini on lock screen"),
+                        minY = defaultMinY,
                     )
-                    if (avatarBtn != null) {
-                        playOsNativeHighlight(appContext, avatarBtn)
+                    if (lockMenuRow != null) {
+                        if (lastStage != 3) {
+                            playOsNativeHighlight(appContext, lockMenuRow)
+                            lastStage = 3
+                        }
+                        delay(350)
+                        continue
                     }
-                    lastStage = 0
-                }
 
-                delay(350)
+                    val settingsHeader = findRowBoundsDynamic(
+                        shizuku = shizuku,
+                        resourceIds = listOf("assistant_robin_settings_page"),
+                        texts = listOf("Quản lý tài khoản", "Lựa chọn ưu tiên", "Điều khiển thiết bị", "Device control"),
+                        minY = defaultMinY,
+                    )
+                    if (settingsHeader != null) {
+                        if (lastStage != 2) {
+                            removeOverlayNow()
+                            scrollDown(appContext, shizuku)
+                            delay(280)
+                            val deviceControlRow = findRowBoundsDynamic(
+                                shizuku = shizuku,
+                                resourceIds = emptyList(),
+                                texts = listOf("Điều khiển thiết bị", "Device control"),
+                                minY = defaultMinY,
+                            )
+                            if (deviceControlRow != null) {
+                                playOsNativeHighlight(appContext, deviceControlRow)
+                                lastStage = 2
+                            }
+                        }
+                        delay(350)
+                        continue
+                    }
+
+                    val avatarMenu = findRowBoundsDynamic(
+                        shizuku = shizuku,
+                        resourceIds = listOf("og_bento_menu_content_container"),
+                        texts = listOf("Quản lý Tài khoản Google", "Manage your Google Account"),
+                        minY = defaultMinY,
+                    )
+                    if (avatarMenu != null) {
+                        if (lastStage != 1) {
+                            val settingsRow = findRowBoundsDynamic(
+                                shizuku = shizuku,
+                                resourceIds = emptyList(),
+                                texts = listOf("Cài đặt", "Settings"),
+                                minY = defaultMinY,
+                            )
+                            if (settingsRow != null) {
+                                playOsNativeHighlight(appContext, settingsRow)
+                                lastStage = 1
+                            }
+                        }
+                        delay(350)
+                        continue
+                    }
+
+                    if (lastStage == -1) {
+                        val avatarBtn = findRowBoundsDynamic(
+                            shizuku = shizuku,
+                            resourceIds = listOf("og_apd_internal_image_view", "og_apd_ring_view"),
+                            texts = listOf("Tài khoản Google", "Google Account", "Đã đăng nhập"),
+                            minY = (dm.heightPixels * 0.04f).toInt(),
+                            allowToolbarArea = true,
+                        )
+                        if (avatarBtn != null) {
+                            playOsNativeHighlight(appContext, avatarBtn)
+                        }
+                        lastStage = 0
+                    }
+
+                    delay(350)
+                }
+            } finally {
+                shizuku.close()
             }
         }
     }
@@ -446,37 +442,41 @@ object SettingsGuideHelper {
         val appContext = context.applicationContext
         dismiss()
         activeJob = scope.launch {
-            val shizuku = shell(appContext)
-            ensureOverlayPermission(appContext, shizuku)
+            val shizuku = ShizukuShell(appContext)
+            try {
+                ensureOverlayPermission(appContext, shizuku)
 
-            delay(420)
-            if (scrollDownFirst) {
-                scrollDown(appContext, shizuku)
-                delay(260)
-            }
+                delay(420)
+                if (scrollDownFirst) {
+                    scrollDown(appContext, shizuku)
+                    delay(260)
+                }
 
-            val dm = appContext.resources.displayMetrics
-            val minY = (dm.heightPixels * minTopRatio.coerceAtLeast(0.11f)).toInt()
-            var target = findRowBoundsDynamic(
-                shizuku = shizuku,
-                resourceIds = resourceIds,
-                texts = texts,
-                minY = minY,
-            )
-            if (!scrollDownFirst && (target == null || target.rect.bottom > dm.heightPixels * 0.99f)) {
-                // Nếu mục nằm khuất dưới màn hình, tự cuộn xuống rồi tìm lại
-                scrollDown(appContext, shizuku)
-                delay(260)
-                target = findRowBoundsDynamic(
+                val dm = appContext.resources.displayMetrics
+                val minY = (dm.heightPixels * minTopRatio.coerceAtLeast(0.11f)).toInt()
+                var target = findRowBoundsDynamic(
                     shizuku = shizuku,
                     resourceIds = resourceIds,
                     texts = texts,
                     minY = minY,
-                ) ?: target
-            }
+                )
+                if (!scrollDownFirst && (target == null || target.rect.bottom > dm.heightPixels * 0.99f)) {
+                    // Nếu mục nằm khuất dưới màn hình, tự cuộn xuống rồi tìm lại
+                    scrollDown(appContext, shizuku)
+                    delay(260)
+                    target = findRowBoundsDynamic(
+                        shizuku = shizuku,
+                        resourceIds = resourceIds,
+                        texts = texts,
+                        minY = minY,
+                    ) ?: target
+                }
 
-            if (target != null) {
-                playOsNativeHighlight(appContext, target)
+                if (target != null) {
+                    playOsNativeHighlight(appContext, target)
+                }
+            } finally {
+                shizuku.close()
             }
         }
     }
@@ -490,24 +490,18 @@ object SettingsGuideHelper {
     }
 
     private suspend fun scrollDown(appContext: Context, shizuku: ShizukuShell) {
+        if (!isShizukuReady()) return
         val dm = appContext.resources.displayMetrics
         val cx = dm.widthPixels / 2
         val startY = (dm.heightPixels * 0.77f).toInt()
         val endY = (dm.heightPixels * 0.18f).toInt()
-        val scrolledViaShell = if (isShizukuReady()) {
-            withContext(Dispatchers.IO) {
-                shizuku.exec("input swipe $cx $startY $cx $endY 320").ok
-            }
-        } else {
-            false
-        }
-        if (!scrolledViaShell) {
-            scrollViaAccessibility()
+        withContext(Dispatchers.IO) {
+            shizuku.exec("input swipe $cx $startY $cx $endY 320")
         }
     }
 
     /**
-     * Tìm động khung bao (`RowTarget`) của dòng cài đặt trên màn hình hiện tại thông qua Accessibility,
+     * Tìm động khung bao (`RowTarget`) của dòng cài đặt trên màn hình hiện tại thông qua
      * `dumpsys activity top` (siêu nhanh ~120ms) hoặc `uiautomator dump`, hoàn toàn không phụ thuộc tọa độ cứng.
      */
     private suspend fun findRowBoundsDynamic(
@@ -519,9 +513,6 @@ object SettingsGuideHelper {
         preferFastActivityDump: Boolean = false,
         scrolledToBottom: Boolean = false,
     ): RowTarget? {
-        // 1. Thử tìm nhanh qua AccessibilityService nếu đang bật
-        findRowViaAccessibility(resourceIds, texts, minY, allowToolbarArea)?.let { return it }
-
         if (!isShizukuReady()) return null
 
         // 2. Nếu có resource-id đặc trưng, thử đọc cây View từ `dumpsys activity top` (~120ms, nhanh gấp 18 lần uiautomator)
@@ -628,43 +619,6 @@ object SettingsGuideHelper {
         }
         null
     }.getOrNull()
-
-    private fun findRowViaAccessibility(
-        resourceIds: List<String>,
-        texts: List<String>,
-        minY: Int,
-        allowToolbarArea: Boolean = false,
-    ): RowTarget? {
-        val service = AssistantAccessibilityService.activeService ?: return null
-        val root = runCatching { service.rootInActiveWindow }.getOrNull() ?: return null
-        val nodes = ArrayList<UiNode>(128)
-        collectAccessibilityNodes(root, null, nodes)
-        return selectTargetFromNodes(nodes, resourceIds, texts, minY, allowToolbarArea)
-    }
-
-    private fun collectAccessibilityNodes(
-        node: AccessibilityNodeInfo?,
-        parent: UiNode?,
-        out: MutableList<UiNode>,
-    ) {
-        node ?: return
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        val uiNode = UiNode(
-            resourceId = node.viewIdResourceName.orEmpty(),
-            text = normalizeText(node.text?.toString().orEmpty()),
-            contentDesc = normalizeText(node.contentDescription?.toString().orEmpty()),
-            clickable = node.isClickable,
-            checkable = node.isCheckable,
-            checked = node.isChecked,
-            bounds = rect,
-            parent = parent,
-        )
-        out.add(uiNode)
-        for (i in 0 until node.childCount) {
-            collectAccessibilityNodes(node.getChild(i), uiNode, out)
-        }
-    }
 
     private data class UiNode(
         val resourceId: String,
@@ -871,46 +825,6 @@ object SettingsGuideHelper {
 
     private val BOUNDS_REGEX = Regex("""\[(\d+),(\d+)]\[(\d+),(\d+)]""")
 
-    private fun scrollViaAccessibility(): Boolean {
-        val service = AssistantAccessibilityService.activeService ?: return false
-        val root = runCatching { service.rootInActiveWindow }.getOrNull() ?: return false
-        val scrollable = findScrollableNode(root)
-        var scrolled = false
-        if (scrollable != null) {
-            scrolled = scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-            scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-        }
-        if (!scrolled) {
-            scrolled = dispatchSwipeUp(service)
-        }
-        return scrolled
-    }
-
-    private fun dispatchSwipeUp(service: AccessibilityService): Boolean = runCatching {
-        val dm = service.resources.displayMetrics
-        val cx = dm.widthPixels / 2f
-        val startY = dm.heightPixels * 0.77f
-        val endY = dm.heightPixels * 0.18f
-        val path = Path().apply {
-            moveTo(cx, startY)
-            lineTo(cx, endY)
-        }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 240L))
-            .build()
-        service.dispatchGesture(gesture, null, null)
-    }.getOrDefault(false)
-
-    private fun findScrollableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        node ?: return null
-        if (node.isScrollable) return node
-        for (i in 0 until node.childCount) {
-            val found = findScrollableNode(node.getChild(i))
-            if (found != null) return found
-        }
-        return null
-    }
-
     /**
      * Phát hiệu ứng sáng dòng y hệt `com.vivo.permissionmanager.utils.l1.a` / `VRecyclerView` của Vivo OriginOS
      * (chỉ nháy nền sáng dịu ngay trên dòng cài đặt rồi tự tắt, không làm tối màn hình, không viền xanh).
@@ -918,34 +832,6 @@ object SettingsGuideHelper {
     private fun playOsNativeHighlight(context: Context, target: RowTarget) {
         removeOverlayNow()
         currentTarget = target
-
-        val service = AssistantAccessibilityService.activeService
-        if (service != null) {
-            val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            val view = VivoOsRowHighlightView(service, target) {
-                removeOverlayNow()
-            }
-            val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                PixelFormat.TRANSLUCENT,
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-            }
-            if (runCatching {
-                    wm.addView(view, lp)
-                    activeOverlay = OverlayHolder(wm, view)
-                    view.startAnimation()
-                }.isSuccess
-            ) {
-                return
-            }
-        }
 
         val appContext = context.applicationContext
         runCatching {
@@ -956,11 +842,16 @@ object SettingsGuideHelper {
         }
         scope.launch {
             delay(90)
-            if (activeActivity == null && currentTarget === target && isShizukuReady()) {
+            if (activeActivityRef?.get() == null && currentTarget === target && isShizukuReady()) {
                 withContext(Dispatchers.IO) {
-                    shell(appContext).exec(
-                        "am start -n ${appContext.packageName}/${SettingsSpotlightActivity::class.java.name} --activity-no-animation >/dev/null 2>&1",
-                    )
+                    val sh = ShizukuShell(appContext)
+                    try {
+                        sh.exec(
+                            "am start -n ${appContext.packageName}/${SettingsSpotlightActivity::class.java.name} --activity-no-animation >/dev/null 2>&1",
+                        )
+                    } finally {
+                        sh.close()
+                    }
                 }
             }
         }
@@ -984,14 +875,14 @@ class SettingsSpotlightActivity : Activity() {
         )
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
-        SettingsGuideHelper.activeActivity = this
+        SettingsGuideHelper.attachActivity(this)
         bindTarget()
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         overridePendingTransition(0, 0)
-        SettingsGuideHelper.activeActivity = this
+        SettingsGuideHelper.attachActivity(this)
         bindTarget()
     }
 
@@ -1023,6 +914,7 @@ class SettingsSpotlightActivity : Activity() {
 
     fun dismissSilently() {
         runCatching { highlightView?.stopAnimation() }
+        highlightView = null
         if (!isFinishing) {
             finish()
             overridePendingTransition(0, 0)
@@ -1031,9 +923,8 @@ class SettingsSpotlightActivity : Activity() {
 
     override fun onDestroy() {
         runCatching { highlightView?.stopAnimation() }
-        if (SettingsGuideHelper.activeActivity === this) {
-            SettingsGuideHelper.activeActivity = null
-        }
+        highlightView = null
+        SettingsGuideHelper.detachActivity(this)
         super.onDestroy()
     }
 }

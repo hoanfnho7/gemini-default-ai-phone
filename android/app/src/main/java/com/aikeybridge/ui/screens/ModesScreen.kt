@@ -1,6 +1,6 @@
 package com.aikeybridge.ui.screens
 
-import android.content.Intent
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -34,7 +34,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.aikeybridge.LaunchActivity
 import com.aikeybridge.R
 import com.aikeybridge.data.ActionMode
 import com.aikeybridge.data.ActiveConfig
@@ -42,9 +41,11 @@ import com.aikeybridge.data.AppSettings
 import com.aikeybridge.data.ConfigResolver
 import com.aikeybridge.data.HardwareMode
 import com.aikeybridge.data.PermissionSnapshot
+import com.aikeybridge.data.PermissionsReader
 import com.aikeybridge.data.UsageMode
 import com.aikeybridge.model.AssistantTarget
 import com.aikeybridge.service.AiQuickTiles
+import com.aikeybridge.service.AssistOverlay
 import com.aikeybridge.ui.Format
 import com.aikeybridge.ui.Intents
 import com.aikeybridge.ui.ScriptStatus
@@ -113,10 +114,6 @@ fun ModesScreen(
     var editingActionSlot by rememberSaveable { mutableStateOf<String?>(null) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
 
-    if (settings.usageMode == UsageMode.SCRIPT) {
-        LaunchedEffect(Unit) { onCheckScript() }
-    }
-
     val wakeLabel = config.profile.wakePhrase?.let { "“$it”" } ?: config.profile.assistantName
 
     Column(modifier.fillMaxSize()) {
@@ -162,26 +159,15 @@ fun ModesScreen(
                 )
             }
             Gap(8.dp)
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlineCta(
-                    text = "Cài đặt Giọng nói",
-                    icon = R.drawable.lc_mic,
-                    iconTint = TextBody,
-                    onClick = { Intents.openVoiceWakeSettings(context) },
-                    modifier = Modifier.weight(1f),
-                    height = 40.dp,
-                    radius = 12.dp,
-                )
-                OutlineCta(
-                    text = "Cài đặt Nút AI",
-                    icon = R.drawable.lc_sparkles,
-                    iconTint = TextBody,
-                    onClick = { Intents.openSmartKey(context) },
-                    modifier = Modifier.weight(1f),
-                    height = 40.dp,
-                    radius = 12.dp,
-                )
-            }
+            OutlineCta(
+                text = "Cài đặt Đánh thức bằng giọng nói",
+                icon = R.drawable.lc_mic,
+                iconTint = TextBody,
+                onClick = { Intents.openVoiceWakeSettings(context) },
+                modifier = Modifier.fillMaxWidth(),
+                height = 40.dp,
+                radius = 12.dp,
+            )
 
             // 2. ỨNG DỤNG AI MẶC ĐỊNH & TƯƠNG TÁC
             SectionLabel("Ứng dụng AI mặc định", Modifier.padding(top = 14.dp))
@@ -212,17 +198,18 @@ fun ModesScreen(
             }
 
             Gap(10.dp)
+            val usesGeminiDefault = target.id == AssistantTarget.GEMINI
             Panel {
                 ToggleRow(
-                    title = "Tự động bật Micro",
-                    subtitle = if (target.voiceUi != null) {
-                        "Tự bật nghe ngay khi ${target.displayName} mở lên"
+                    title = "Tự động bật Micro (Gemini)",
+                    subtitle = if (usesGeminiDefault) {
+                        "Tự chạm nút Micro nghe ngay khi Gemini mở lên (tắt nếu chỉ muốn gõ/hỏi màn hình)"
                     } else {
-                        "${target.displayName} không hỗ trợ tự bật Micro"
+                        "Áp dụng khi nút dùng Gemini mặc định · các nút đặt riêng “Gemini (bật Micro)” vẫn tự bật Micro"
                     },
-                    checked = settings.autoMic && target.voiceUi != null,
+                    checked = settings.autoMic,
                     onCheckedChange = onToggleAutoMic,
-                    enabled = target.voiceUi != null,
+                    enabled = true,
                     icon = R.drawable.lc_mic,
                     divider = false,
                 )
@@ -253,13 +240,20 @@ fun ModesScreen(
             Gap(8.dp)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlineCta(
-                    text = "Thử Gọi AI",
-                    icon = R.drawable.lc_rocket,
+                    text = "Thử Gemini",
+                    icon = R.drawable.lc_sparkles,
                     iconTint = Accent,
                     onClick = {
-                        context.startActivity(
-                            Intent(context, LaunchActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
+                        // Gọi trực tiếp lớp phủ Gemini theo công tắc Tự động bật Micro; tuyệt đối không fallback mở app toàn màn hình.
+                        PermissionsReader.applyAssistantSecureSettingsFromApp(context, AssistantTarget.GEMINI)
+                        val assist = AssistOverlay.launchGemini(context, wantMic = settings.autoMic)
+                        if (!assist.ok) {
+                            Toast.makeText(
+                                context,
+                                "Không mở được lớp phủ Gemini (${assist.detail}). Kiểm tra Google là trợ lý mặc định.",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     },
                     modifier = Modifier.weight(1f),
                     height = 42.dp,
@@ -270,11 +264,11 @@ fun ModesScreen(
                     icon = R.drawable.lc_scan_search,
                     iconTint = Accent,
                     onClick = {
-                        context.startActivity(
-                            Intent(context, LaunchActivity::class.java)
-                                .setAction(LaunchActivity.ACTION_CTS)
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
+                        PermissionsReader.applyAssistantSecureSettingsFromApp(context, AssistantTarget.GOOGLE_CTS)
+                        val cts = AssistOverlay.launchCircleToSearch(context)
+                        if (!cts.ok) {
+                            AssistOverlay.launch(context)
+                        }
                     },
                     modifier = Modifier.weight(1f),
                     height = 42.dp,

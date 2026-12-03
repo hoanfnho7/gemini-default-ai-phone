@@ -6,13 +6,14 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.widget.Toast
 import com.aikeybridge.data.ActionMode
 import com.aikeybridge.data.ConfigSource
 import com.aikeybridge.data.PermissionsReader
 import com.aikeybridge.diagnostics.Attempt
 import com.aikeybridge.diagnostics.AttemptLog
 import com.aikeybridge.diagnostics.Diagnostics
-import com.aikeybridge.service.AssistantAccessibilityService
+import com.aikeybridge.model.AssistantTarget
 import com.aikeybridge.service.AssistOverlay
 import com.aikeybridge.service.AssistantLauncher
 
@@ -21,19 +22,37 @@ import com.aikeybridge.service.AssistantLauncher
  */
 class LaunchActivity : Activity() {
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val pendingRun = Runnable {
+        if (!isFinishing && !isDestroyed) {
+            executeAndFinish()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         disableTransitions()
         super.onCreate(savedInstanceState)
+        scheduleExecution(intent)
+    }
 
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        scheduleExecution(intent)
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(pendingRun)
+        super.onDestroy()
+    }
+
+    private fun scheduleExecution(currentIntent: android.content.Intent?) {
+        mainHandler.removeCallbacks(pendingRun)
         // Tránh gọi SearchManager.launchAssist + finish() ngay trong onCreate() khi cửa sổ vừa khởi tạo:
         // trên Android 16 OriginOS sẽ làm AssistDataRequester treo đúng 3000ms chờ AssistStructure từ Activity đang tắt.
-        val requestedDelay = intent?.getLongExtra(EXTRA_DELAY_MS, 0L)?.coerceIn(0L, 1500L) ?: 0L
+        val requestedDelay = currentIntent?.getLongExtra(EXTRA_DELAY_MS, 0L)?.coerceIn(0L, 1500L) ?: 0L
         val effectiveDelay = if (requestedDelay > 0L) requestedDelay else 80L
-        Handler(Looper.getMainLooper()).postDelayed({
-            if (!isFinishing && !isDestroyed) {
-                executeAndFinish()
-            }
-        }, effectiveDelay)
+        mainHandler.postDelayed(pendingRun, effectiveDelay)
     }
 
     private fun executeAndFinish() {
@@ -48,88 +67,100 @@ class LaunchActivity : Activity() {
         val explicitTarget = extraTargetId?.let { id -> source?.catalog?.target(id) }
         val mode = extraMode ?: config?.shortcutAction ?: ActionMode.DEFAULT
 
-        val engine = AssistantAccessibilityService.activeEngine
-        if (!extraCustomApp && explicitTarget == null && engine != null && !fromScript && (mode == ActionMode.DEFAULT || mode == ActionMode.GEMINI_VOICE)) {
-            engine.launchFromShortcut(mode)
-        } else {
-            Diagnostics.init(this)
-            AttemptLog.init(this)
-            val startedAt = SystemClock.elapsedRealtime()
-            val (outcome, flowName) = if (extraCustomApp) {
-                val settings = source?.settings?.state?.value
-                val customPkg = settings?.customTargetPackage?.takeIf { it.isNotBlank() }
-                val customLabel = settings?.customTargetLabel?.takeIf { it.isNotBlank() } ?: customPkg ?: "Ứng dụng khác"
-                if (customPkg != null) {
-                    val res = AssistantLauncher.launchPackage(this, customPkg, customLabel)
-                    res to customLabel
-                } else if (config != null) {
-                    val res = AssistantLauncher.launch(this, config.target)
-                    res to config.target.displayName
-                } else {
-                    val assist = AssistOverlay.launch(this)
-                    assist to "Ứng dụng khác"
-                }
-            } else if (explicitTarget != null) {
-                val res = AssistantLauncher.launch(this, explicitTarget)
-                res to explicitTarget.displayName
+        Diagnostics.init(this)
+        AttemptLog.init(this)
+        val startedAt = SystemClock.elapsedRealtime()
+        val autoMic = source?.settings?.state?.value?.autoMic ?: true
+        val (outcome, flowName) = if (extraCustomApp) {
+            val settings = source?.settings?.state?.value
+            val customPkg = settings?.customTargetPackage?.takeIf { it.isNotBlank() }
+            val customLabel = settings?.customTargetLabel?.takeIf { it.isNotBlank() } ?: customPkg ?: "Ứng dụng khác"
+            if (customPkg != null) {
+                val res = AssistantLauncher.launchPackage(this, customPkg, customLabel)
+                res to customLabel
+            } else if (config != null && !config.target.overlayNeedsDefaultAssistant) {
+                val res = AssistantLauncher.launch(this, config.target)
+                res to config.target.displayName
             } else {
-                when (mode) {
-                    ActionMode.GOOGLE_CTS -> {
-                        PermissionsReader.applyAssistantSecureSettingsFromApp(this, "google_cts")
+                val assist = AssistOverlay.launchGemini(this, wantMic = autoMic)
+                assist to "Ứng dụng khác"
+            }
+        } else if (explicitTarget != null) {
+            val res = if (explicitTarget.overlayNeedsDefaultAssistant) {
+                if (explicitTarget.id == AssistantTarget.GOOGLE_CTS) {
+                    AssistOverlay.launchCircleToSearch(this)
+                } else {
+                    AssistOverlay.launchGemini(this, wantMic = autoMic)
+                }
+            } else {
+                AssistantLauncher.launch(this, explicitTarget)
+            }
+            res to explicitTarget.displayName
+        } else {
+            when (mode) {
+                ActionMode.GOOGLE_CTS -> {
+                    PermissionsReader.applyAssistantSecureSettingsFromApp(this, "google_cts")
+                    val cts = AssistOverlay.launchCircleToSearch(this)
+                    val res = if (cts.ok) cts else AssistOverlay.launchGemini(this, wantMic = false)
+                    res to "Google · Circle to Search"
+                }
+                ActionMode.GOOGLE_APP -> {
+                    val appRes = AssistantLauncher.launchPackage(this, AssistantLauncher.GOOGLE_PACKAGE, "Google")
+                    appRes to "Google"
+                }
+                ActionMode.GEMINI_SCREEN -> {
+                    PermissionsReader.applyAssistantSecureSettingsFromApp(this, "gemini")
+                    val assist = AssistOverlay.launchGemini(this, wantMic = false)
+                    assist to "Gemini · Hỏi màn hình"
+                }
+                ActionMode.GEMINI_VOICE -> {
+                    // Luôn mở đúng lớp phủ Gemini, không fallback mở app toàn màn hình.
+                    PermissionsReader.applyAssistantSecureSettingsFromApp(this, "gemini")
+                    val assist = AssistOverlay.launchGemini(this, wantMic = true)
+                    assist to "Gemini"
+                }
+                ActionMode.DEFAULT -> {
+                    val targetId = config?.target?.id ?: "gemini"
+                    PermissionsReader.applyAssistantSecureSettingsFromApp(this, targetId)
+                    if (config == null) {
+                        val assist = AssistOverlay.launchGemini(this, wantMic = autoMic)
+                        assist to "Gemini"
+                    } else if (config.target.id == AssistantTarget.GOOGLE_CTS) {
                         val cts = AssistOverlay.launchCircleToSearch(this)
-                        val res = if (cts.ok) cts else AssistOverlay.launch(this)
-                        res to "Google · Circle to Search"
-                    }
-                    ActionMode.GOOGLE_APP -> {
-                        val appRes = AssistantLauncher.launchPackage(this, AssistantLauncher.GOOGLE_PACKAGE, "Google")
-                        appRes to "Google"
-                    }
-                    ActionMode.GEMINI_SCREEN -> {
-                        PermissionsReader.applyAssistantSecureSettingsFromApp(this, "gemini")
-                        val assist = AssistOverlay.launch(this)
-                        val res = if (assist.ok) assist else AssistantLauncher.launchPackage(this, PermissionsReader.GEMINI_PACKAGE, "Gemini")
-                        res to "Gemini · Hỏi màn hình"
-                    }
-                    ActionMode.GEMINI_VOICE -> {
-                        // Luôn mở đúng Gemini, tách biệt hoàn toàn khỏi mục Ứng dụng AI mặc định / Thanh cử chỉ.
-                        PermissionsReader.applyAssistantSecureSettingsFromApp(this, "gemini")
-                        val assist = AssistOverlay.launch(this)
-                        val res = if (assist.ok) assist else AssistantLauncher.launchPackage(this, PermissionsReader.GEMINI_PACKAGE, "Gemini")
-                        res to "Gemini"
-                    }
-                    ActionMode.DEFAULT -> {
-                        val targetId = config?.target?.id ?: "gemini"
-                        PermissionsReader.applyAssistantSecureSettingsFromApp(this, targetId)
-                        if (config == null) {
-                            val assist = AssistOverlay.launch(this)
-                            assist to "Gemini"
-                        } else if (!config.target.overlayNeedsDefaultAssistant) {
-                            val res = AssistantLauncher.launch(this, config.target)
-                            res to config.target.displayName
-                        } else {
-                            val assist = AssistOverlay.launch(this)
-                            val res = if (assist.ok) assist else AssistantLauncher.launch(this, config.target)
-                            res to config.target.displayName
-                        }
+                        val res = if (cts.ok) cts else AssistOverlay.launchGemini(this, wantMic = false)
+                        res to config.target.displayName
+                    } else if (!config.target.overlayNeedsDefaultAssistant) {
+                        val res = AssistantLauncher.launch(this, config.target)
+                        res to config.target.displayName
+                    } else {
+                        val assist = AssistOverlay.launchGemini(this, wantMic = autoMic)
+                        assist to config.target.displayName
                     }
                 }
             }
-            Diagnostics.log(
-                if (outcome.ok) Diagnostics.Level.SUCCESS else Diagnostics.Level.ERROR,
-                "shortcut",
-                "Gọi AI ($flowName): ${outcome.detail}",
+        }
+        Diagnostics.log(
+            if (outcome.ok) Diagnostics.Level.SUCCESS else Diagnostics.Level.ERROR,
+            "shortcut",
+            "Gọi AI ($flowName): ${outcome.detail}",
+        )
+        if (!outcome.ok && !fromScript) {
+            Toast.makeText(
+                applicationContext,
+                "Không mở được lớp phủ $flowName (${outcome.detail})",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+        if (!fromScript) {
+            AttemptLog.record(
+                Attempt(
+                    at = System.currentTimeMillis(),
+                    flow = "Lối tắt → $flowName",
+                    ok = outcome.ok,
+                    durationMs = SystemClock.elapsedRealtime() - startedAt,
+                    detail = outcome.detail,
+                ),
             )
-            if (!fromScript) {
-                AttemptLog.record(
-                    Attempt(
-                        at = System.currentTimeMillis(),
-                        flow = "Lối tắt → $flowName",
-                        ok = outcome.ok,
-                        durationMs = SystemClock.elapsedRealtime() - startedAt,
-                        detail = outcome.detail,
-                    ),
-                )
-            }
         }
         finish()
         disableTransitions()

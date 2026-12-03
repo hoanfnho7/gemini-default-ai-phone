@@ -103,12 +103,14 @@ fun OverviewScreen(
     onOpenProfiles: () -> Unit = {},
     onOpenScript: () -> Unit,
     scriptStatus: ScriptStatus,
+    wirelessAdb: com.aikeybridge.shell.WirelessAdbUiState = com.aikeybridge.shell.WirelessAdbUiState(),
     scriptStartedThisBoot: Boolean,
     onCheckScript: () -> Unit,
     onStartScript: () -> Unit,
     onStartAndLock: () -> Unit = onStartScript,
     onStopScript: () -> Unit,
     onLockDevMode: () -> Unit = {},
+    onEnableBankMode: () -> Unit = {},
     onRequestShizuku: () -> Unit = {},
     onConnectShizuku: () -> Unit = onRequestShizuku,
     onConnectBuiltInEngine: () -> Unit = onRequestShizuku,
@@ -125,7 +127,9 @@ fun OverviewScreen(
     val context = LocalContext.current
     val oneTime = settings.usageMode == UsageMode.ONE_TIME
     val scriptOn = scriptStatus.running == true || (scriptStatus.running == null && scriptStartedThisBoot)
-    val bankSafe = !permissions.devOptionsEnabled && !permissions.adbEnabled
+    val devStillOn = permissions.devOptionsEnabled || permissions.adbEnabled
+    val bankSafe = !permissions.devOptionsEnabled && !permissions.adbEnabled && !permissions.adbWifiEnabled
+    val devLockedOnly = !devStillOn && permissions.adbWifiEnabled
     val wakePhrase = config.profile.wakePhrase?.let { "“$it”" } ?: config.profile.assistantName
 
     if (config.shellWatch != null) {
@@ -140,6 +144,7 @@ fun OverviewScreen(
         onConnectShizuku = onConnectShizuku,
         onStartWirelessPairing = onStartWirelessPairing,
         onLockDevMode = onLockDevMode,
+        onEnableBankMode = onEnableBankMode,
     )
     val requiredGuideItems = guideItems.filter { it.required }
     val missingRequired = requiredGuideItems.filter { !it.granted }
@@ -148,12 +153,12 @@ fun OverviewScreen(
 
     // Trạng thái đóng/mở từng bước: tự động mở bước đang cần người dùng thực hiện
     var step1Expanded by rememberSaveable(permissions.ready) { mutableStateOf(!permissions.ready) }
-    var step2Expanded by rememberSaveable(permissions.ready, scriptOn) {
-        mutableStateOf(permissions.ready && !scriptOn)
+    var step2Expanded by rememberSaveable(permissions.ready, scriptOn, oneTime) {
+        mutableStateOf(permissions.ready && !scriptOn && !oneTime)
     }
     var step2TechExpanded by rememberSaveable { mutableStateOf(false) }
-    var step3Expanded by rememberSaveable(scriptOn, bankSafe) {
-        mutableStateOf(scriptOn && !bankSafe)
+    var step3Expanded by rememberSaveable(scriptOn, bankSafe, oneTime) {
+        mutableStateOf((scriptOn || oneTime) && !bankSafe)
     }
 
     Column(modifier.fillMaxSize()) {
@@ -177,7 +182,7 @@ fun OverviewScreen(
                 config = config,
                 permissions = permissions,
                 scriptOn = scriptOn,
-                scriptBusy = scriptStatus.busy,
+                scriptBusy = scriptStatus.busy || wirelessAdb.connecting,
                 bankSafe = bankSafe,
                 oneTime = oneTime,
                 romChanged = romChanged,
@@ -190,7 +195,7 @@ fun OverviewScreen(
             SectionLabel(
                 "Thiết lập (3 bước)",
                 Modifier.padding(top = 2.dp),
-                action = if (permissions.ready && scriptOn && bankSafe) "Hoàn tất 3/3 ✓" else null,
+                action = if (permissions.ready && (scriptOn || oneTime) && bankSafe) "Hoàn tất 3/3 ✓" else null,
             )
 
             // --- BƯỚC 1: CẤP QUYỀN CƠ BẢN ---
@@ -245,7 +250,8 @@ fun OverviewScreen(
             }
 
             // --- BƯỚC 2: KẾT NỐI & BẬT SCRIPT NỀN ---
-            val canAutoConnectWireless = permissions.adbWifiEnabled && permissions.wirelessAdbPaired
+            val canAutoConnectWireless = permissions.wirelessAdbPaired &&
+                (permissions.adbWifiEnabled || com.aikeybridge.shell.BuiltInWirelessAdb.canAutoEnableWifiAdb(context))
             val preferShizuku = settings.shellBackend == ShellBackend.SHIZUKU ||
                 (settings.shellBackend == ShellBackend.AUTO && permissions.shizukuBinderAlive && !permissions.shizukuPermissionGranted)
 
@@ -253,12 +259,15 @@ fun OverviewScreen(
                 stepNumber = 2,
                 title = "Bật Script nền",
                 subtitle = when {
+                    oneTime -> "Đang ở chế độ Chỉ dùng lối tắt (không chạy Script nền)"
+                    wirelessAdb.connecting -> "Đang kết nối Gỡ lỗi không dây…"
                     scriptStatus.busy -> "Đang kích hoạt & bật Script…"
                     scriptOn -> "Đang chạy ngầm trong RAM"
                     permissions.shizukuGranted -> "Đã kết nối công cụ chạy lệnh · Sẵn sàng bật"
+                    canAutoConnectWireless -> "Đã ghép nối trước đó · chạm để tự kết nối Engine"
                     else -> "Cần kết nối Gỡ lỗi không dây (6 số) hoặc Shizuku"
                 },
-                completed = scriptOn,
+                completed = scriptOn || oneTime,
                 expanded = step2Expanded,
                 onToggleExpand = { step2Expanded = !step2Expanded },
             ) {
@@ -280,14 +289,14 @@ fun OverviewScreen(
                 } else if (permissions.shizukuGranted) {
                     val primaryText = when {
                         scriptStatus.busy -> "Đang kích hoạt & bật Script…"
-                        !bankSafe && scriptOn -> "Cập nhật Script & Tắt Gỡ lỗi"
-                        !bankSafe -> "Bật Script & Tự tắt Gỡ lỗi"
+                        devStillOn && scriptOn -> "Cập nhật Script & Tắt Gỡ lỗi"
+                        devStillOn -> "Bật Script & Tự tắt Gỡ lỗi"
                         scriptOn -> "Cập nhật lại Script nền"
                         else -> "Kích hoạt & Bật Script nền"
                     }
                     PrimaryCta(
                         text = primaryText,
-                        onClick = if (!bankSafe) onStartAndLock else onStartScript,
+                        onClick = if (devStillOn) onStartAndLock else onStartScript,
                         leadingIcon = R.drawable.lc_terminal,
                         loading = scriptStatus.busy,
                         modifier = Modifier.fillMaxWidth(),
@@ -322,6 +331,7 @@ fun OverviewScreen(
                     )
                     Gap(10.dp)
                     val connectText = when {
+                        wirelessAdb.connecting -> "Đang kết nối Gỡ lỗi không dây…"
                         preferShizuku && permissions.shizukuBinderAlive -> "Cấp quyền Shizuku ngay"
                         preferShizuku && permissions.shizukuAppInstalled -> "Mở ứng dụng Shizuku"
                         preferShizuku -> "Cài đặt / Mở Shizuku"
@@ -331,13 +341,14 @@ fun OverviewScreen(
                     }
                     val connectAction: () -> Unit = when {
                         preferShizuku -> onConnectShizuku
-                        permissions.shizukuRunning || canAutoConnectWireless -> onRequestShizuku
+                        permissions.shizukuRunning || canAutoConnectWireless -> onConnectBuiltInEngine
                         else -> onStartWirelessPairing
                     }
                     PrimaryCta(
                         text = connectText,
                         onClick = connectAction,
                         leadingIcon = R.drawable.lc_terminal,
+                        loading = wirelessAdb.connecting,
                         modifier = Modifier.fillMaxWidth(),
                         height = 48.dp,
                         radius = 14.dp,
@@ -409,7 +420,7 @@ fun OverviewScreen(
                                     "Tiến trình: pid ${scriptStatus.pid} · đã tách khỏi adbd · ${WatchScript.PATH}"
                                 scriptStatus.running == true ->
                                     "Tiến trình: pid ${scriptStatus.pid} · đang chạy · ${WatchScript.PATH}"
-                                scriptStartedThisBoot ->
+                                scriptStatus.running == null && scriptStartedThisBoot ->
                                     "Tiến trình: đã khởi chạy trong phiên bật máy này"
                                 else ->
                                     "Tiến trình: chưa chạy (${WatchScript.PATH})"
@@ -467,25 +478,34 @@ fun OverviewScreen(
             // --- BƯỚC 3: TẮT GỠ LỖI ---
             StepCard(
                 stepNumber = 3,
-                title = "Tắt Gỡ lỗi",
-                subtitle = if (bankSafe) {
-                    "Đã tắt · Dùng Ngân hàng & VNeID"
-                } else {
-                    "Cần tắt để dùng Ngân hàng & VNeID"
+                title = "Tắt Gỡ lỗi (Ngân hàng / VNeID)",
+                subtitle = when {
+                    bankSafe -> "Đã tắt sạch 3 khóa · An toàn 100% VNeID & Ngân hàng"
+                    devLockedOnly -> "Đã tắt USB & Dev · Còn Gỡ lỗi Wi-Fi (VNeID sẽ chặn)"
+                    else -> "Cần tắt để dùng Ngân hàng & VNeID"
                 },
                 completed = bankSafe,
                 expanded = step3Expanded,
                 onToggleExpand = { step3Expanded = !step3Expanded },
             ) {
-                if (!bankSafe) {
+                if (devStillOn) {
                     if (permissions.shizukuGranted) {
                         PrimaryCta(
-                            text = "Tắt Gỡ lỗi ngay",
+                            text = if (scriptStatus.busy) "Đang tắt Gỡ lỗi & giữ Script…" else "Tắt Gỡ lỗi USB & Dev (giữ Script)",
                             onClick = onLockDevMode,
                             leadingIcon = R.drawable.lc_shield_check,
+                            loading = scriptStatus.busy,
                             modifier = Modifier.fillMaxWidth(),
                             height = 46.dp,
                             radius = 13.dp,
+                        )
+                        Gap(8.dp)
+                        OutlineCta(
+                            text = "Chế độ VNeID · Tắt sạch 3 khóa (dừng Script tạm)",
+                            onClick = onEnableBankMode,
+                            modifier = Modifier.fillMaxWidth(),
+                            height = 40.dp,
+                            radius = 12.dp,
                         )
                     } else {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -508,13 +528,32 @@ fun OverviewScreen(
                             }
                         }
                     }
-                } else {
-                    OutlineCta(
-                        text = "Mở Tùy chọn nhà phát triển",
-                        onClick = { Intents.openDeveloperSettings(context) },
+                } else if (devLockedOnly) {
+                    BodyText(
+                        "Trên Android 15/16, Gỡ lỗi không dây (adb_wifi) đang giữ Script sống. " +
+                            "Tránh mở lại trang Tùy chọn nhà phát triển (hệ thống sẽ tự ngắt adbd làm chết Script). " +
+                            "Khi cần mở VNeID hoặc app ngân hàng gắt, bấm nút dưới để tắt sạch cả 3 khóa trong 1 chạm:",
+                        12.sp,
+                        Muted,
+                        lineHeight = 17.sp,
+                    )
+                    Gap(10.dp)
+                    PrimaryCta(
+                        text = if (scriptStatus.busy) "Đang tắt sạch 3 khóa…" else "Chế độ VNeID · Tắt sạch 3 khóa",
+                        onClick = onEnableBankMode,
+                        leadingIcon = R.drawable.lc_shield_check,
+                        loading = scriptStatus.busy,
                         modifier = Modifier.fillMaxWidth(),
-                        height = 40.dp,
-                        radius = 12.dp,
+                        height = 46.dp,
+                        radius = 13.dp,
+                    )
+                } else {
+                    BodyText(
+                        "Đã tắt sạch cả 3 khóa: Tùy chọn nhà phát triển, Gỡ lỗi USB và Gỡ lỗi không dây. " +
+                            "An toàn 100% cho VNeID & mọi app ngân hàng.",
+                        12.sp,
+                        Accent,
+                        lineHeight = 17.sp,
                     )
                 }
             }
@@ -592,13 +631,18 @@ private fun HeroStatusCard(
             )
         }
 
+        val heroTitle = if (config.voiceAction != config.buttonAction) {
+            "Cử chỉ → ${config.voiceAction.shortLabel} · Nguồn → ${config.buttonAction.shortLabel}"
+        } else {
+            "${config.profile.assistantName} → ${config.target.displayName}"
+        }
         BodyText(
-            "${config.profile.assistantName} → ${config.target.displayName}",
-            20.sp,
+            heroTitle,
+            if (config.voiceAction != config.buttonAction) 16.sp else 20.sp,
             if (allGood) CommunityTitle else TextMain,
             weight = FontWeight.Bold,
-            letterSpacing = (-0.4).sp,
-            lineHeight = 25.sp,
+            letterSpacing = (-0.3).sp,
+            lineHeight = 22.sp,
         )
 
         if (romChanged && onOpenSetup != null) {

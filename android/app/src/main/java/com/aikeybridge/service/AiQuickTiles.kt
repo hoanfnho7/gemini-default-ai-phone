@@ -1,5 +1,6 @@
 package com.aikeybridge.service
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.app.StatusBarManager
 import android.content.ComponentName
@@ -14,6 +15,7 @@ import android.widget.Toast
 import com.aikeybridge.LaunchActivity
 import com.aikeybridge.R
 import com.aikeybridge.data.ActionMode
+import com.aikeybridge.data.SettingsRepository
 
 /**
  * 2 nút nhanh (Quick Settings Tile) trên thanh Trung tâm điều khiển (Control Center):
@@ -127,18 +129,26 @@ abstract class BaseAiTileService : TileService() {
             )
             startActivityAndCollapse(pi)
         } else {
-            @Suppress("DEPRECATION")
-            startActivityAndCollapse(intent)
+            startActivityAndCollapseLegacy(intent)
         }
+    }
+
+    @Suppress("DEPRECATION")
+    @SuppressLint("StartActivityAndCollapseDeprecated")
+    private fun startActivityAndCollapseLegacy(intent: Intent) {
+        startActivityAndCollapse(intent)
     }
 }
 
 class GeminiTileService : BaseAiTileService() {
     override val requestCode = 4101
-    override fun buildLaunchIntent(): Intent =
-        Intent(this, LaunchActivity::class.java)
-            .putExtra(LaunchActivity.EXTRA_ACTION_MODE, ActionMode.GEMINI_VOICE.name)
+    override fun buildLaunchIntent(): Intent {
+        val autoMic = runCatching { SettingsRepository(this).state.value.autoMic }.getOrDefault(true)
+        val mode = if (autoMic) ActionMode.GEMINI_VOICE else ActionMode.GEMINI_SCREEN
+        return Intent(this, LaunchActivity::class.java)
+            .putExtra(LaunchActivity.EXTRA_ACTION_MODE, mode.name)
             .putExtra(LaunchActivity.EXTRA_DELAY_MS, 250L)
+    }
 }
 
 class CtsTileService : BaseAiTileService() {

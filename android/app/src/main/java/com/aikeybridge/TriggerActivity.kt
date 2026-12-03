@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Bundle
 import com.aikeybridge.data.ConfigSource
 import com.aikeybridge.diagnostics.Diagnostics
+import com.aikeybridge.service.AssistOverlay
 import com.aikeybridge.service.AssistantLauncher
 
 class TriggerActivity : Activity() {
@@ -14,11 +15,16 @@ class TriggerActivity : Activity() {
         setShowWhenLocked(true)
         setTurnScreenOn(true)
 
-        val config = runCatching { ConfigSource(this).current() }.getOrNull()
+        val source = runCatching { ConfigSource(this) }.getOrNull()
+        val config = runCatching { source?.current() }.getOrNull()
         if (config == null) {
             Diagnostics.error("lock", "TriggerActivity không tải được profile.")
         } else {
-            val outcome = AssistantLauncher.launch(this, config.target)
+            val outcome = if (config.target.overlayNeedsDefaultAssistant) {
+                AssistOverlay.launchGemini(this, wantMic = source?.settings?.state?.value?.autoMic ?: true)
+            } else {
+                AssistantLauncher.launch(this, config.target)
+            }
             Diagnostics.log(
                 if (outcome.ok) Diagnostics.Level.SUCCESS else Diagnostics.Level.ERROR,
                 "lock",

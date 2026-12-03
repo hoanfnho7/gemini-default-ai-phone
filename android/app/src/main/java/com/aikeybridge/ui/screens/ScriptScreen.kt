@@ -81,6 +81,7 @@ fun ScriptScreen(
     onSetShellBackend: (ShellBackend) -> Unit = {},
     onStartAndLock: () -> Unit = onStart,
     onLockDevMode: () -> Unit = {},
+    onEnableBankMode: () -> Unit = {},
     onStartWirelessPairing: () -> Unit = {},
     onMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -103,8 +104,8 @@ fun ScriptScreen(
             ScreenTitle("Script nền", size = 26.sp)
             Gap(10.dp)
             BodyText(
-                "Bản thuần Script nền — hoàn toàn không có dịch vụ Trợ năng trong APK nên dùng được mọi app ngân hàng. " +
-                    "Bấm bật một lần: app tự chạy các lệnh kích hoạt + chạy script ngầm trong RAM. Xong tắt Tuỳ chọn nhà phát triển & Gỡ lỗi USB, script vẫn chạy.",
+                "Bản thuần Script nền — hoàn toàn không có dịch vụ Trợ năng trong APK. " +
+                    "Bấm bật một lần: app tự chạy lệnh kích hoạt + chạy script ngầm trong RAM. Trên Android 15/16, tắt Dev Options & USB giữ Script chạy; khi cần vào VNeID bấm Chế độ VNeID để tắt sạch cả 3 khóa.",
                 13.5.sp,
                 Muted,
                 lineHeight = 20.sp,
@@ -158,16 +159,16 @@ fun ScriptScreen(
                             MonoText(
                                 when {
                                     status.running == true && status.detachedFromAdbd == true ->
-                                        "pid ${status.pid} · đã tách khỏi adbd · tắt Gỡ lỗi vẫn chạy"
+                                        "pid ${status.pid} · đã tách khỏi adbd · tắt sạch gỡ lỗi vẫn chạy"
                                     status.running == true && status.detachedFromAdbd == false ->
-                                        "pid ${status.pid} · đang chạy ngầm · tắt Gỡ lỗi vẫn chạy"
+                                        "pid ${status.pid} · nằm trong cgroup adbd (Android 15/16) · tắt adb_wifi sẽ dừng script"
                                     status.running == true -> "pid ${status.pid} · ${WatchScript.PATH}"
-                                    startedThisBoot -> "đã bật trong phiên khởi động này · gọi $wake để thử"
+                                    status.running == null && startedThisBoot -> "đã bật trong phiên khởi động này · gọi $wake để thử"
                                     status.running == null -> "bật Shizuku để kích hoạt & khởi chạy"
                                     else -> "hô $wake sẽ vẫn mở ${config.profile.assistantName}"
                                 },
                                 9.sp,
-                                if (status.running == true || startedThisBoot) Accent else TextFaint,
+                                if (status.running == true || (status.running == null && startedThisBoot)) Accent else TextFaint,
                             )
                         }
                         if (permissions.shizukuGranted) {
@@ -184,37 +185,43 @@ fun ScriptScreen(
                     }
                 }
 
-                if (status.running == true || startedThisBoot) {
-                    val bankSafe = !permissions.devOptionsEnabled && !permissions.adbEnabled
+                if (status.running == true || (status.running == null && startedThisBoot) || permissions.adbWifiEnabled) {
+                    val devStillOn = permissions.devOptionsEnabled || permissions.adbEnabled
+                    val bankSafe = !devStillOn && !permissions.adbWifiEnabled
+                    val devLockedOnly = !devStillOn && permissions.adbWifiEnabled
                     SectionLabel("Bước cuối · dùng app ngân hàng & VNeID", Modifier.padding(top = 12.dp))
                     Panel {
                         NavRow(
-                            title = if (bankSafe) {
-                                "Đã tắt Tùy chọn nhà phát triển & Gỡ lỗi ✓"
-                            } else {
-                                "Tắt Tùy chọn nhà phát triển & Gỡ lỗi"
+                            title = when {
+                                bankSafe -> "Đã tắt sạch cả 3 khóa Gỡ lỗi ✓"
+                                devLockedOnly -> "Chế độ VNeID · Tắt sạch 3 khóa"
+                                else -> "Tắt Tùy chọn nhà phát triển & Gỡ lỗi"
                             },
                             subtitle = when {
                                 bankSafe ->
-                                    "dùng mọi app ngân hàng & VNeID bình thường · script vẫn chạy ngầm"
+                                    "An toàn 100% VNeID & mọi app ngân hàng"
+                                devLockedOnly ->
+                                    "Đã tắt USB & Dev · còn adb_wifi nuôi Script (VNeID sẽ chặn) · chạm để tắt sạch 3 khóa"
                                 permissions.shizukuGranted ->
-                                    "chạm để Engine tự tắt ngay · script và Engine vẫn chạy ngầm"
+                                    "chạm để Engine tự tắt USB & Dev ngay (giữ Script)"
                                 else ->
-                                    "bắt buộc để dùng app ngân hàng · script vẫn chạy, chỉ mất khi khởi động lại máy"
+                                    "bắt buộc để dùng app ngân hàng · tránh mở lại trang Dev sau khi đã tắt"
                             },
                             subColor = if (bankSafe) Accent else Warn,
                             trailing = when {
                                 bankSafe -> "đã tắt"
+                                devLockedOnly -> "tắt sạch"
                                 permissions.shizukuGranted -> "tắt ngay"
                                 else -> "mở"
                             },
                             trailingColor = if (bankSafe) Accent else Warn,
-                            onClick = if (bankSafe) {
-                                null
-                            } else if (permissions.shizukuGranted) {
-                                onLockDevMode
-                            } else {
-                                { Intents.openDeveloperSettings(context) }
+                            onClick = when {
+                                bankSafe -> null
+                                devLockedOnly -> onEnableBankMode
+                                permissions.shizukuGranted -> onLockDevMode
+                                else -> {
+                                    { Intents.openDeveloperSettings(context) }
+                                }
                             },
                             divider = false,
                         )
@@ -343,8 +350,8 @@ fun ScriptScreen(
                 }
                 Gap(10.dp)
                 BodyText(
-                    "Lưu ý: Script chạy riêng bằng quyền shell, không phụ thuộc app: tắt Tuỳ chọn nhà phát triển, Gỡ lỗi USB, dừng Shizuku, " +
-                        "vuốt tắt app hay dọn đa nhiệm đều không làm script dừng. Khởi động lại máy thì phải bật lại (cần Shizuku).",
+                    "Lưu ý: Script chạy riêng bằng quyền shell, không phụ thuộc app: vuốt tắt app hay dọn đa nhiệm không làm script dừng. " +
+                        "Trên Android 15/16, kernel khóa tiến trình theo cgroup adbd nên khi ra ngoài mất Wi-Fi (hoặc tắt sạch 3 khóa cho VNeID) script sẽ tạm dừng và tự bật lại khi về Wi-Fi.",
                     11.sp,
                     TextFaint,
                     Modifier.padding(horizontal = 2.dp),
@@ -384,7 +391,8 @@ fun ScriptScreen(
         ) {
             if (scriptContent != null) {
                 val devStillOn = permissions.devOptionsEnabled || permissions.adbEnabled
-                val canAutoConnectWireless = permissions.adbWifiEnabled && permissions.wirelessAdbPaired
+                val canAutoConnectWireless = permissions.wirelessAdbPaired &&
+                    (permissions.adbWifiEnabled || com.aikeybridge.shell.BuiltInWirelessAdb.canAutoEnableWifiAdb(context))
                 val preferShizuku = shellBackend == ShellBackend.SHIZUKU ||
                     (shellBackend == ShellBackend.AUTO && permissions.shizukuBinderAlive && !permissions.shizukuPermissionGranted)
                 val ctaText = when {

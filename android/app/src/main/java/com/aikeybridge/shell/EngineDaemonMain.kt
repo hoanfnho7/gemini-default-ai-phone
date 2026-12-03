@@ -72,18 +72,18 @@ object EngineDaemonMain {
         appendLine("GPKG='com.google.android.googlequicksearchbox'")
         appendLine("GSVC=\"\$GPKG/com.google.android.voiceinteraction.GsaVoiceInteractionService\"")
         appendLine("[ \"\$(stat -c %u \"\$IPC_DIR\" 2>/dev/null)\" = \"2000\" ] && rm -rf \"\$IPC_DIR\" 2>/dev/null")
-        appendLine("for sf in \"\$REQ_FILE\" \"\$ENABLED_FILE\" \"\$DIR/${WatchScript.ALIVE_FILE}\" \"\$DIR/script-events.log\" \"\$DIR/${WatchScript.STATE_FILE}\" \"\$DIR/${WatchScript.TRACE_FILE}\"; do")
+        appendLine("for sf in \"\$ALIVE_FILE\" \"\$REQ_FILE\" \"\$ENABLED_FILE\" \"\$DIR/${WatchScript.ALIVE_FILE}\" \"\$DIR/script-events.log\" \"\$DIR/${WatchScript.STATE_FILE}\" \"\$DIR/${WatchScript.TRACE_FILE}\"; do")
         appendLine("  [ \"\$(stat -c %u \"\$sf\" 2>/dev/null)\" = \"2000\" ] && rm -f \"\$sf\" 2>/dev/null")
         appendLine("done")
         appendLine("for pf in \"\$PID_FILE\" \"\$LEGACY_PID_FILE\"; do")
         appendLine("  if [ -f \"\$pf\" ]; then")
         appendLine("    OLD_PID=\$(cat \"\$pf\" 2>/dev/null)")
         appendLine("    if [ -n \"\$OLD_PID\" ] && [ \"\$OLD_PID\" != \"\$MY_PID\" ]; then")
-        appendLine("      ( sleep 1; kill -9 \"\$OLD_PID\" 2>/dev/null ) </dev/null >/dev/null 2>&1 &")
+        appendLine("      kill -9 \"\$OLD_PID\" 2>/dev/null")
         appendLine("    fi")
         appendLine("  fi")
         appendLine("done")
-        appendLine("( sleep 1; ps -A -o PID,ARGS 2>/dev/null | grep '[a]kb-engine\\.sh' | while read p r; do [ \"\$p\" != \"\$MY_PID\" ] && kill -9 \"\$p\" 2>/dev/null; done ) </dev/null >/dev/null 2>&1 &")
+        appendLine("ps -A -o PID,PPID,ARGS 2>/dev/null | grep '[a]kb-engine\\.sh' | while read p pp r; do [ \"\$p\" != \"\$MY_PID\" ] && [ \"\$pp\" != \"\$MY_PID\" ] && kill -9 \"\$p\" 2>/dev/null; done")
         appendLine("if grep -q 'ANCHOR_ADB_WIFI' ${WatchScript.PATH} 2>/dev/null; then")
         appendLine("  sed -i '/adb_wifi_enabled/d; /ANCHOR_ADB_WIFI/d' ${WatchScript.PATH} 2>/dev/null")
         appendLine("  ps -A -o PID,ARGS 2>/dev/null | grep -E '${WatchScript.STOP_PATTERN}' | while read p r; do kill -9 \"\$p\" 2>/dev/null; done")
@@ -92,9 +92,9 @@ object EngineDaemonMain {
         appendLine("  fi")
         appendLine("fi")
         appendLine("echo \"\$MY_PID\" > \"\$PID_FILE\" 2>/dev/null")
-        appendLine("echo \"\$MY_PID\" > \"\$LEGACY_PID_FILE\" 2>/dev/null")
+        appendLine("[ -f \"\$LEGACY_PID_FILE\" ] && echo \"\$MY_PID\" > \"\$LEGACY_PID_FILE\" 2>/dev/null")
         appendLine("rm -f \"\$IPC_DIR\"/.tmp-* 2>/dev/null")
-        appendLine("date +%s > \"\$ALIVE_FILE\" 2>/dev/null")
+        appendLine("[ -f \"\$ALIVE_FILE\" ] && [ \"\$(stat -c %u \"\$ALIVE_FILE\" 2>/dev/null)\" != \"2000\" ] && date +%s > \"\$ALIVE_FILE\" 2>/dev/null")
         appendLine("heal_assistant() {")
         appendLine("  if [ ! -s \"\$TMP_ENABLED\" ] && [ ! -s \"\$ENABLED_FILE\" ]; then return; fi")
         appendLine("  role=\$(cmd role get-role-holders android.app.role.ASSISTANT 2>/dev/null)")
@@ -113,7 +113,9 @@ object EngineDaemonMain {
         appendLine("    settings put secure visual_query_accessibility_detection_enabled 1 2>/dev/null")
         appendLine("    a2=\$(settings get secure assistant 2>/dev/null)")
         appendLine("    v2=\$(settings get secure voice_interaction_service 2>/dev/null)")
-        appendLine("    if [ \"\$a2\" != \"\$GSVC\" ] || [ \"\$v2\" != \"\$GSVC\" ]; then")
+        appendLine("    s1b=\$(settings get secure assist_structure_enabled 2>/dev/null)")
+        appendLine("    s2b=\$(settings get secure assist_screenshot_enabled 2>/dev/null)")
+        appendLine("    if [ \"\$a2\" != \"\$GSVC\" ] || [ \"\$v2\" != \"\$GSVC\" ] || [ \"\$s1b\" = \"0\" ] || [ \"\$s2b\" = \"0\" ]; then")
         appendLine("      cmd activity broadcast -n com.aikeybridge/.shell.WirelessAdbPairingReceiver -a ${BuiltInWirelessAdb.ACTION_HEAL_ASSISTANT} --receiver-include-background >/dev/null 2>&1")
         appendLine("    fi")
         appendLine("  fi")
@@ -157,9 +159,10 @@ object EngineDaemonMain {
         appendLine("  if [ -s \"\$REQ_FILE\" ]; then")
         appendLine("    did_ipc=1")
         appendLine("    : > \"\$REQ_FILE\" 2>/dev/null")
-        appendLine("    date +%s > \"\$ALIVE_FILE\" 2>/dev/null")
+        appendLine("    [ -f \"\$ALIVE_FILE\" ] && [ \"\$(stat -c %u \"\$ALIVE_FILE\" 2>/dev/null)\" != \"2000\" ] && date +%s > \"\$ALIVE_FILE\" 2>/dev/null")
         appendLine("  fi")
         appendLine("  if [ \$did_ipc -eq 1 ]; then")
+        appendLine("    awake=1")
         appendLine("    fast_ticks=120")
         appendLine("  fi")
         appendLine("}")
@@ -179,8 +182,8 @@ object EngineDaemonMain {
         appendLine("      step=20")
         appendLine("      sleep 2")
         appendLine("    else")
-        appendLine("      step=100")
-        appendLine("      sleep 10")
+        appendLine("      step=40")
+        appendLine("      sleep 4")
         appendLine("    fi")
         appendLine("  fi")
         appendLine("  hb_t=\$((hb_t + step))")
@@ -191,7 +194,7 @@ object EngineDaemonMain {
         appendLine("    cur_pid=\"\"")
         appendLine("    read -r cur_pid < \"\$PID_FILE\" 2>/dev/null")
         appendLine("    if [ -n \"\$cur_pid\" ] && [ \"\$cur_pid\" != \"\$MY_PID\" ]; then break; fi")
-        appendLine("    date +%s > \"\$ALIVE_FILE\" 2>/dev/null")
+        appendLine("    [ -f \"\$ALIVE_FILE\" ] && [ \"\$(stat -c %u \"\$ALIVE_FILE\" 2>/dev/null)\" != \"2000\" ] && date +%s > \"\$ALIVE_FILE\" 2>/dev/null")
         appendLine("  fi")
         appendLine("  if [ \$awake -eq 1 ]; then watch_lim=300; heal_lim=600; else watch_lim=600; heal_lim=3000; fi")
         appendLine("  if [ \$watch_t -ge \$watch_lim ]; then")
@@ -209,7 +212,7 @@ object EngineDaemonMain {
         appendLine("  fi")
         appendLine("  if [ \$heal_t -ge \$heal_lim ]; then")
         appendLine("    heal_t=0")
-        appendLine("    heal_assistant")
+        appendLine("    heal_assistant </dev/null >/dev/null 2>&1 &")
         appendLine("  fi")
         appendLine("done")
     }
@@ -229,14 +232,13 @@ object EngineDaemonMain {
             append("pm grant $pkg android.permission.WRITE_SECURE_SETTINGS 2>/dev/null; ")
             append("pm grant $pkg android.permission.READ_LOGS 2>/dev/null; ")
             append("cmd appops set $pkg SYSTEM_ALERT_WINDOW allow 2>/dev/null; ")
-            append("ps -A -o PID,ARGS 2>/dev/null | grep -E '[a]kb_engine|[c]om\\.aikeybridge:shell' | while read p r; do kill -9 \$p 2>/dev/null; done; ")
+            append("ps -A -o PID,ARGS 2>/dev/null | grep -E '[a]kb_engine' | while read p r; do kill -9 \$p 2>/dev/null; done; ")
             append("[ \"\$(stat -c %u '$extDir/${EngineBinderProvider.IPC_DIR}' 2>/dev/null)\" = \"2000\" ] && rm -rf '$extDir/${EngineBinderProvider.IPC_DIR}' 2>/dev/null; ")
-            append("for sf in '$extDir/${EngineBinderProvider.REQ_FILE}' '$extDir/${WatchScript.ENABLED_FILE}' '$extDir/${WatchScript.ALIVE_FILE}' '$extDir/script-events.log' '$extDir/${WatchScript.STATE_FILE}' '$extDir/${WatchScript.TRACE_FILE}'; do [ \"\$(stat -c %u \"\$sf\" 2>/dev/null)\" = \"2000\" ] && rm -f \"\$sf\" 2>/dev/null; done; ")
-            append("date +%s > '$extDir/${EngineBinderProvider.ALIVE_FILE}' 2>/dev/null; ")
+            append("for sf in '$extDir/${EngineBinderProvider.ALIVE_FILE}' '$extDir/${EngineBinderProvider.REQ_FILE}' '$extDir/${WatchScript.ENABLED_FILE}' '$extDir/${WatchScript.ALIVE_FILE}' '$extDir/script-events.log' '$extDir/${WatchScript.STATE_FILE}' '$extDir/${WatchScript.TRACE_FILE}'; do [ \"\$(stat -c %u \"\$sf\" 2>/dev/null)\" = \"2000\" ] && rm -f \"\$sf\" 2>/dev/null; done; ")
             append("echo $encoded | base64 -d > $PATH.tmp; ")
             append("if ! cmp -s $PATH.tmp $PATH 2>/dev/null || ! ps -A -o ARGS 2>/dev/null | grep -q '[a]kb-engine.sh'; then ")
             append("chmod 755 $PATH.tmp && mv -f $PATH.tmp $PATH; ")
-            append("setsid sh $PATH </dev/null >/dev/null 2>&1 & sleep 0.15; ")
+            append("setsid sh $PATH </dev/null >/dev/null 2>&1 & sleep 0.2; ")
             append("else rm -f $PATH.tmp 2>/dev/null; fi")
         }
     }
@@ -247,8 +249,20 @@ object EngineDaemonMain {
      */
     const val LOCK_DEV_MODE_CMD: String =
         "pm grant com.aikeybridge android.permission.WRITE_SECURE_SETTINGS 2>/dev/null; " +
-            "ps -A -o PID,ARGS 2>/dev/null | grep -E '[a]kb_engine|[c]om\\.aikeybridge:shell|[c]om\\.android\\.commands\\.content\\.Content' | while read p r; do kill -9 \$p 2>/dev/null; done; " +
             "cmd activity broadcast -n com.aikeybridge/.shell.WirelessAdbPairingReceiver -a com.aikeybridge.action.LOCK_DEV_MODE --receiver-include-background >/dev/null 2>&1; " +
             "settings put global adb_enabled 0; " +
+            "settings put global development_settings_enabled 0; " +
+            "ps -A -o PID,ARGS 2>/dev/null | grep -E '[a]kb_engine|[c]om\\.android\\.commands\\.content\\.Content' | while read p r; do kill -9 \$p 2>/dev/null; done"
+
+    /**
+     * Lệnh Chế độ Ngân hàng / VNeID (tắt sạch cả 3 khóa: `adb_enabled=0`, `adb_wifi_enabled=0`,
+     * `development_settings_enabled=0` và dừng script nền) để qua 100% VNeID & mọi app ngân hàng gắt.
+     */
+    const val LOCK_ALL_DEBUG_CMD: String =
+        "pm grant com.aikeybridge android.permission.WRITE_SECURE_SETTINGS 2>/dev/null; " +
+            "ps -A -o PID,ARGS 2>/dev/null | grep -E '${WatchScript.STOP_PATTERN}' | while read p r; do kill -9 \$p 2>/dev/null; done; " +
+            ": > ${WatchScript.TMP_ENABLED_PATH} 2>/dev/null; " +
+            "settings put global adb_enabled 0; " +
+            "settings put global adb_wifi_enabled 0; " +
             "settings put global development_settings_enabled 0"
 }

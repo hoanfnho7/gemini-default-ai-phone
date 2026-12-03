@@ -124,9 +124,11 @@ fun SetupScreen(
         "screen_context" -> permissions.screenContextEnabled
         "overlay_google" -> permissions.googleVivoDetail.floating ?: permissions.googleVivoGranted
         "overlay_gemini" -> permissions.geminiVivoDetail.floating ?: permissions.geminiVivoGranted
-        "battery_whitelist" -> permissions.bothBatteryUnrestricted
-        "gemini_bg" -> permissions.geminiBatteryUnrestricted &&
-            (permissions.geminiVivoDetail.bgPopup ?: permissions.geminiVivoGranted)
+        "battery_whitelist" -> if (config.target.id == com.aikeybridge.model.AssistantTarget.GOOGLE_CTS) {
+            permissions.googleBatteryUnrestricted
+        } else {
+            permissions.bothBatteryUnrestricted
+        }
         else -> null
     }
 
@@ -150,10 +152,6 @@ fun SetupScreen(
             "Mở Cửa sổ nổi Gemini" to {
                 Intents.openAppPermissions(context, Intents.GEMINI_PACKAGE, perId = 10004)
             }
-        "gemini_bg" ->
-            "Mở Bật lên dưới nền Gemini" to {
-                Intents.openAppPermissions(context, Intents.GEMINI_PACKAGE, perId = 10007)
-            }
         "battery_whitelist" ->
             "Mở Pin dưới nền" to {
                 val targetPkg = when {
@@ -163,7 +161,7 @@ fun SetupScreen(
                 }
                 Intents.openBackgroundBatterySettings(context, targetPkg)
             }
-        "vivo_agent_bg", "copilot_locale" ->
+        "jovi_background", "jovi_any_background", "locale" ->
             "Mở Đánh thức giọng nói" to { Intents.openVoiceWakeSettings(context) }
         else -> null
     }
@@ -344,7 +342,8 @@ fun SetupScreen(
                 .padding(start = 24.dp, end = 24.dp, bottom = 12.dp),
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                val canAutoConnectWireless = permissions.adbWifiEnabled && permissions.wirelessAdbPaired
+                val canAutoConnectWireless = permissions.wirelessAdbPaired &&
+                    (permissions.adbWifiEnabled || com.aikeybridge.shell.BuiltInWirelessAdb.canAutoEnableWifiAdb(context))
                 val preferShizuku = shellBackend == ShellBackend.SHIZUKU ||
                     (shellBackend == ShellBackend.AUTO && permissions.shizukuBinderAlive && !permissions.shizukuPermissionGranted)
                 val action: Triple<String, Int?, () -> Unit> = when {
@@ -675,7 +674,7 @@ private fun NoStepsCard(config: ActiveConfig) {
         BodyText("Không cần lệnh shell", 13.sp, TextMain, weight = FontWeight.SemiBold)
         BodyText(
             "${config.target.displayName} được mở trực tiếp bằng gói ứng dụng, và ${config.profile.displayName} " +
-                "không cần vá thêm. Chỉ cần Trợ năng và Tự khởi chạy.",
+                "không cần vá thêm lệnh shell.",
             11.5.sp,
             TextDim,
             lineHeight = 16.sp,

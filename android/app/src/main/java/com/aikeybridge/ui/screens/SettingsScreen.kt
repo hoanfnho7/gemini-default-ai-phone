@@ -119,11 +119,8 @@ fun SettingsScreen(
     var expandAllLogs by rememberSaveable { mutableStateOf(false) }
 
     val profile = config.profile
-    if (config.shellWatch != null) {
-        LaunchedEffect(Unit) { onCheckScript() }
-    }
 
-    val previewLimit = if (expandAllLogs) 40 else 5
+    val previewLimit = if (expandAllLogs) Int.MAX_VALUE else 5
     val recentAttempts = remember(attempts, previewLimit) { attempts.asReversed().take(previewLimit) }
     val recentEntries = remember(entries, previewLimit) { entries.asReversed().take(previewLimit) }
 

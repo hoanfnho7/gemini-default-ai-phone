@@ -131,6 +131,7 @@ internal fun rememberPermissionGuideItems(
     onConnectShizuku: () -> Unit = onRequestShizuku,
     onStartWirelessPairing: () -> Unit = {},
     onLockDevMode: () -> Unit = {},
+    onEnableBankMode: () -> Unit = {},
 ): List<PermissionGuideItem> {
     val context = LocalContext.current
     val wakePhrase = config.profile.wakePhrase ?: "Hi Jovi"
@@ -178,14 +179,14 @@ internal fun rememberPermissionGuideItems(
                 id = "gemini_perms",
                 section = "1. Quyền bắt buộc (Kiểm tra tự động)",
                 title = "Quyền của Gemini",
-                subtitle = if (!permissions.targetInstalled) {
+                subtitle = if (!permissions.geminiInstalled) {
                     "Chưa cài ứng dụng Gemini"
                 } else if (permissions.geminiVivoGranted) {
                     "Đã bật đủ 5 quyền Quản lý thiết bị"
                 } else {
                     bDetail.missingGeminiSummary() ?: "Cần bật đủ 5 quyền Quản lý thiết bị"
                 },
-                granted = permissions.geminiVivoGranted && permissions.targetInstalled,
+                granted = permissions.geminiVivoGranted && permissions.geminiInstalled,
                 required = true,
                 pathSummary = "Cài đặt → Ứng dụng → Gemini → Quyền → Tất cả quyền (tự cuộn tới mục cần bật)",
                 steps = listOf(
@@ -202,9 +203,9 @@ internal fun rememberPermissionGuideItems(
                         ),
                     ),
                 ),
-                openButtonLabel = if (permissions.targetInstalled) "Mở quyền của Gemini" else "Cài đặt Gemini",
+                openButtonLabel = if (permissions.geminiInstalled) "Mở quyền của Gemini" else "Cài đặt Gemini",
                 onOpenSettings = {
-                    if (permissions.targetInstalled) {
+                    if (permissions.geminiInstalled) {
                         Intents.openAppPermissions(
                             context,
                             Intents.GEMINI_PACKAGE,
@@ -213,6 +214,40 @@ internal fun rememberPermissionGuideItems(
                     } else {
                         Intents.openPlayStore(context, Intents.GEMINI_PACKAGE)
                     }
+                },
+            ),
+            PermissionGuideItem(
+                id = "self_autostart",
+                section = "1. Quyền bắt buộc (Kiểm tra tự động)",
+                title = "Tự khởi động (AI Key Bridge)",
+                subtitle = if (permissions.selfAutostartGranted) {
+                    "Đã bật Tự động khởi động cho AI Key Bridge"
+                } else {
+                    "Đang tắt: Cần bật để Vivo không chặn tự nối lại sau khi đóng app / reboot"
+                },
+                granted = permissions.selfAutostartGranted,
+                required = true,
+                pathSummary = "Cài đặt → Ứng dụng → AI Key Bridge → Quyền → Tất cả quyền → Tự động khởi động",
+                steps = listOf(
+                    "Bấm nút “Mở Tự khởi động AI Key Bridge” — máy sẽ mở thẳng trang quyền của AI Key Bridge và nháy sáng mục “Tự động khởi động”.",
+                    "Bật công tắc “Tự động khởi động” để hệ thống không chặn việc tự dựng lại Script khi về Wi-Fi hoặc sau khi khởi động lại máy.",
+                ),
+                images = listOf(
+                    GuideImage(
+                        resId = R.drawable.guide_vivo_perm_google,
+                        label = "Tự khởi động AI Key Bridge",
+                        spotlights = listOf(
+                            SpotlightRect(65, 505, 1195, 735),
+                        ),
+                    ),
+                ),
+                openButtonLabel = "Mở Tự khởi động AI Key Bridge",
+                onOpenSettings = {
+                    Intents.openAppPermissions(
+                        context,
+                        context.packageName,
+                        10002,
+                    )
                 },
             ),
             PermissionGuideItem(
@@ -464,21 +499,23 @@ internal fun rememberPermissionGuideItems(
             PermissionGuideItem(
                 id = "dev_options",
                 section = "3. Công cụ kích hoạt & Bảo mật ngân hàng",
-                title = "Tắt Tùy chọn nhà phát triển",
+                title = "Tắt Tùy chọn nhà phát triển & Gỡ lỗi",
                 subtitle = when {
-                    !permissions.devOptionsEnabled && !permissions.adbEnabled ->
-                        "Đã tắt — dùng app ngân hàng & VNeID bình thường ✓"
+                    !permissions.devOptionsEnabled && !permissions.adbEnabled && !permissions.adbWifiEnabled ->
+                        "Đã tắt sạch 3 khóa — an toàn 100% VNeID & Ngân hàng ✓"
+                    !permissions.devOptionsEnabled && !permissions.adbEnabled && permissions.adbWifiEnabled ->
+                        "Đã tắt USB & Dev · còn Gỡ lỗi Wi-Fi nuôi Script (bấm để tắt sạch cho VNeID)"
                     permissions.shizukuGranted ->
-                        "Đang bật — bấm để Engine tự tắt ngay (Script vẫn chạy)"
+                        "Đang bật — bấm để Engine tự tắt USB & Dev ngay (giữ Script)"
                     else ->
                         "Đang bật — tắt sau khi đã bật Script nền để dùng ngân hàng"
                 },
-                granted = !permissions.devOptionsEnabled && !permissions.adbEnabled,
+                granted = !permissions.devOptionsEnabled && !permissions.adbEnabled && !permissions.adbWifiEnabled,
                 required = false,
                 pathSummary = "Tự động tắt bằng Engine nội bộ hoặc Cài đặt → Tùy chọn nhà phát triển",
                 steps = listOf(
-                    "Nếu Engine nội bộ đang chạy, chỉ cần bấm nút bên dưới — app sẽ tự động tắt Gỡ lỗi USB và Tùy chọn nhà phát triển ngay lập tức.",
-                    "Hoặc mở Tùy chọn nhà phát triển và gạt TẮT công tắc tổng ở đầu trang để dùng mọi app ngân hàng & VNeID.",
+                    "Bấm nút bên dưới để tự tắt Gỡ lỗi USB & Tùy chọn nhà phát triển (giữ Script) hoặc tắt sạch cả 3 khóa (kể cả Gỡ lỗi không dây) khi cần mở VNeID.",
+                    "Không mở lại trang Tùy chọn nhà phát triển khi công tắc đang tắt vì Android sẽ tự tắt adbd làm dừng Script.",
                 ),
                 images = listOf(
                     GuideImage(
@@ -490,13 +527,18 @@ internal fun rememberPermissionGuideItems(
                         warmGlow = true,
                     ),
                 ),
-                openButtonLabel = if (permissions.shizukuGranted && (permissions.devOptionsEnabled || permissions.adbEnabled)) {
-                    "Tắt Tùy chọn nhà phát triển ngay"
-                } else {
-                    "Mở Tùy chọn nhà phát triển"
+                openButtonLabel = when {
+                    !permissions.devOptionsEnabled && !permissions.adbEnabled && permissions.adbWifiEnabled ->
+                        "Chế độ VNeID · Tắt sạch 3 khóa"
+                    permissions.shizukuGranted && (permissions.devOptionsEnabled || permissions.adbEnabled) ->
+                        "Tắt Tùy chọn nhà phát triển ngay"
+                    else ->
+                        "Mở Tùy chọn nhà phát triển"
                 },
                 onOpenSettings = {
-                    if (permissions.shizukuGranted && (permissions.devOptionsEnabled || permissions.adbEnabled)) {
+                    if (!permissions.devOptionsEnabled && !permissions.adbEnabled && permissions.adbWifiEnabled) {
+                        onEnableBankMode()
+                    } else if (permissions.shizukuGranted && (permissions.devOptionsEnabled || permissions.adbEnabled)) {
                         onLockDevMode()
                     } else {
                         Intents.openDeveloperSettings(context)
@@ -521,6 +563,7 @@ fun PermissionsScreen(
     onConnectShizuku: () -> Unit = onRequestShizuku,
     onStartWirelessPairing: () -> Unit = {},
     onLockDevMode: () -> Unit = {},
+    onEnableBankMode: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var activeGuideIndex by rememberSaveable { mutableIntStateOf(-1) }
@@ -532,6 +575,7 @@ fun PermissionsScreen(
         onConnectShizuku = onConnectShizuku,
         onStartWirelessPairing = onStartWirelessPairing,
         onLockDevMode = onLockDevMode,
+        onEnableBankMode = onEnableBankMode,
     )
 
     val missingRequired = items.filter { it.required && !it.granted }

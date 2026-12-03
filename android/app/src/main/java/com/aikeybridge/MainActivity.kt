@@ -78,7 +78,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         SettingsGuideHelper.dismiss()
-        viewModel.refreshPermissions()
+        viewModel.checkScript()
     }
 
     override fun onDestroy() {

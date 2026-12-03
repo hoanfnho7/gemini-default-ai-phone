@@ -6,9 +6,11 @@ import android.content.Context
 import android.database.Cursor
 import android.net.Uri
 import android.os.Binder
+import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.SystemClock
+import android.provider.Settings
 import java.io.File
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicLong
@@ -33,6 +35,7 @@ class EngineBinderProvider : ContentProvider() {
             val appCtx = it.applicationContext
             appContext = appCtx
             requestDaemonReconnect(appCtx)
+            WifiAutoReconnectJob.ensureScheduled(appCtx)
         }
         return true
     }
@@ -81,7 +84,7 @@ class EngineBinderProvider : ContentProvider() {
         const val ALIVE_FILE = "engine-alive"
         const val PID_FILE = "engine-daemon.pid"
         const val IPC_DIR = "ipc"
-        private const val ALIVE_MAX_AGE_MS = 25_000L
+        private const val ALIVE_MAX_AGE_MS = 45_000L
 
         private val clientToken = Binder()
         private val listeners = CopyOnWriteArraySet<() -> Unit>()
@@ -120,10 +123,63 @@ class EngineBinderProvider : ContentProvider() {
             val dir = runCatching { ctx.getExternalFilesDir(null) }.getOrNull() ?: return false
             val aliveFile = File(dir, ALIVE_FILE)
             if (!aliveFile.exists()) return false
+            // Trên Android 15/16 (API 35+), cgroup của adbd bị khóa chặt: khi cả Gỡ lỗi không dây lẫn USB
+            // đều đã tắt (0), adbd đã dừng và SIGKILL akb-engine.sh — không được tin file engine-alive cũ < 45s.
+            if (isAdbdFullyStoppedOnLockedCgroup(ctx)) {
+                runCatching { aliveFile.delete() }
+                return false
+            }
             val now = System.currentTimeMillis()
             val bootAt = now - SystemClock.elapsedRealtime()
             val modified = aliveFile.lastModified()
             return modified >= bootAt && (now - modified) <= ALIVE_MAX_AGE_MS
+        }
+
+        fun isAdbdFullyStoppedOnLockedCgroup(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < 35) return false
+            val adbWifiOn = runCatching {
+                Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) == 1
+            }.getOrDefault(false)
+            val adbUsbOn = runCatching {
+                Settings.Global.getInt(context.contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
+            }.getOrDefault(false)
+            return !adbWifiOn && !adbUsbOn
+        }
+
+        fun clearStaleAliveIfAdbdStopped(context: Context) {
+            if (!isAdbdFullyStoppedOnLockedCgroup(context)) return
+            val dir = runCatching { context.getExternalFilesDir(null) }.getOrNull() ?: return
+            runCatching { File(dir, ALIVE_FILE).delete() }
+            val stateFile = File(dir, WatchScript.STATE_FILE)
+            val stateText = runCatching { if (stateFile.exists()) stateFile.readText() else "" }.getOrDefault("")
+            val detached = stateText.isNotBlank() && WatchScript.processGroups(stateText).isEmpty()
+            if (!detached) {
+                val scriptAlive = File(dir, WatchScript.ALIVE_FILE)
+                if (scriptAlive.exists() && scriptAlive.length() > 0L) {
+                    runCatching { scriptAlive.writeText("") }
+                }
+            }
+        }
+
+        /**
+         * Xác minh `akb-engine.sh` thực sự đang sống bằng cách ghi vào [REQ_FILE] và chờ daemon xóa trống nó.
+         * Tránh trường hợp `adbd` vừa tắt giết daemon nhưng file [ALIVE_FILE] vẫn còn mới (< 45s) gây báo sống giả.
+         */
+        suspend fun probeDaemonAlive(context: Context, timeoutMs: Long = 2_400L): Boolean = withContext(Dispatchers.IO) {
+            if (service() != null) return@withContext true
+            val dir = runCatching { context.getExternalFilesDir(null) }.getOrNull() ?: return@withContext false
+            val aliveFile = File(dir, ALIVE_FILE)
+            if (!aliveFile.exists()) return@withContext false
+            val reqFile = File(dir, REQ_FILE)
+            runCatching { reqFile.writeText("1", Charsets.UTF_8) }.onFailure { return@withContext false }
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                if (reqFile.length() == 0L) return@withContext true
+                delay(80)
+            }
+            // Không ai dọn REQ_FILE -> daemon đã chết thật, xóa ALIVE_FILE cũ để không báo sống giả nữa.
+            runCatching { aliveFile.delete() }
+            false
         }
 
         fun service(): IShellService? {

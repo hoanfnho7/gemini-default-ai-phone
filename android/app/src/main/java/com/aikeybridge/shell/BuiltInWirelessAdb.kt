@@ -94,6 +94,7 @@ object BuiltInWirelessAdb {
     const val ACTION_LOCK_DEV_MODE = "com.aikeybridge.action.LOCK_DEV_MODE"
     const val ACTION_HEAL_ASSISTANT = "com.aikeybridge.action.HEAL_ASSISTANT"
     const val ACTION_LAUNCH_CTS = "com.aikeybridge.action.LAUNCH_CTS"
+    const val ACTION_LAUNCH_GEMINI = "com.aikeybridge.action.LAUNCH_GEMINI"
     const val KEY_PAIRING_CODE_TEXT = "pairing_code"
 
     private const val SERVICE_TYPE_TLS_PAIRING = "_adb-tls-pairing._tcp"
@@ -102,6 +103,7 @@ object BuiltInWirelessAdb {
     internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val connectMutex = Mutex()
+    private val mdnsLock = Any()
 
     private val _state = MutableStateFlow(WirelessAdbUiState())
     val state: StateFlow<WirelessAdbUiState> = _state.asStateFlow()
@@ -243,10 +245,13 @@ object BuiltInWirelessAdb {
                 }
             }
         }
-        pairingMdns = pMdns
-        connectMdns = cMdns
-        pMdns.start()
-        cMdns.start()
+        synchronized(mdnsLock) {
+            stopMdnsLocked()
+            pairingMdns = pMdns
+            connectMdns = cMdns
+            pMdns.start()
+            cMdns.start()
+        }
     }
 
     fun stopPairingFlow(context: Context) {
@@ -258,7 +263,28 @@ object BuiltInWirelessAdb {
         nm?.cancel(NOTIF_ID)
     }
 
+    /**
+     * Dọn dẹp khi [WirelessAdbPairingService] bị hệ thống hoặc người dùng dừng từ trình quản lý tiến trình:
+     * dừng sạch mDNS và reset `pairingActive = false` để không chặn vĩnh viễn `tryAutoEnableWifiAdb()`.
+     */
+    internal fun onPairingServiceDestroyed() {
+        stopMdns()
+        _state.update { current ->
+            if (current.pairingActive || current.pairingPort > 0) {
+                current.copy(pairingActive = false, pairingPort = -1)
+            } else {
+                current
+            }
+        }
+    }
+
     private fun stopMdns() {
+        synchronized(mdnsLock) {
+            stopMdnsLocked()
+        }
+    }
+
+    private fun stopMdnsLocked() {
         runCatching { pairingMdns?.stop() }
         runCatching { connectMdns?.stop() }
         pairingMdns = null
@@ -320,18 +346,20 @@ object BuiltInWirelessAdb {
             )
             var pairedOk = false
             var lastError: String? = null
-            outer@ for (targetPort in candidatePorts) {
-                for (targetHost in candidateHosts) {
-                    val ok = runCatching {
-                        mgr.pair(targetHost, targetPort, code)
-                    }.onFailure { e ->
-                        lastError = e.message ?: e.javaClass.simpleName
-                        Diagnostics.warn("adb", "Ghép nối thử tại $targetHost:$targetPort thất bại: $lastError")
-                    }.getOrDefault(false)
-                    if (ok) {
-                        port = targetPort
-                        pairedOk = true
-                        break@outer
+            connectMutex.withLock {
+                outer@ for (targetPort in candidatePorts) {
+                    for (targetHost in candidateHosts) {
+                        val ok = runCatching {
+                            mgr.pair(targetHost, targetPort, code)
+                        }.onFailure { e ->
+                            lastError = e.message ?: e.javaClass.simpleName
+                            Diagnostics.warn("adb", "Ghép nối thử tại $targetHost:$targetPort thất bại: $lastError")
+                        }.getOrDefault(false)
+                        if (ok) {
+                            port = targetPort
+                            pairedOk = true
+                            break@outer
+                        }
                     }
                 }
             }
@@ -434,26 +462,33 @@ object BuiltInWirelessAdb {
     suspend fun connectAndBootstrapDaemon(
         context: Context,
         allowAutoEnableWifiAdb: Boolean = true,
+        forceReconnect: Boolean = false,
     ): Boolean = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
-        if (EngineBinderProvider.isAlive(appContext)) return@withContext true
+        if (!forceReconnect && EngineBinderProvider.isAlive(appContext)) return@withContext true
 
         connectMutex.withLock {
-            if (EngineBinderProvider.isAlive(appContext)) return@withLock true
+            if (!forceReconnect && EngineBinderProvider.isAlive(appContext)) return@withLock true
 
-            // Thử đánh thức daemon sẵn có trong RAM trước (trường hợp đã bật trong lần khởi động này)
-            EngineBinderProvider.requestDaemonReconnect(appContext)
-            repeat(5) {
-                if (EngineBinderProvider.isAlive(appContext)) {
-                    EngineBinderProvider.notifyStateChanged()
-                    return@withLock true
+            if (!forceReconnect) {
+                // Thử đánh thức daemon sẵn có trong RAM trước (trường hợp đã bật trong lần khởi động này)
+                EngineBinderProvider.requestDaemonReconnect(appContext)
+                repeat(5) {
+                    if (EngineBinderProvider.isAlive(appContext)) {
+                        EngineBinderProvider.notifyStateChanged()
+                        return@withLock true
+                    }
+                    delay(60)
                 }
-                delay(60)
             }
 
             _state.update { it.copy(connecting = true) }
+            val mgr = getManager(appContext)
             try {
-                val mgr = getManager(appContext)
+                if (forceReconnect) {
+                    runCatching { mgr.disconnect() }
+                    _state.update { it.copy(connectPort = -1) }
+                }
                 val connected = ensureAdbConnected(appContext, mgr, allowAutoEnableWifiAdb)
                 if (!connected) {
                     return@withLock false
@@ -464,9 +499,14 @@ object BuiltInWirelessAdb {
                 // Đặt sẵn yêu cầu kết nối mới trước khi khởi chạy EngineDaemonMain
                 EngineBinderProvider.requestDaemonReconnect(appContext)
 
-                // Khởi chạy EngineDaemonMain tách khỏi cgroup adbd
+                // Khởi chạy EngineDaemonMain tách khỏi phiên shell rồi NGẮT NGAY socket TLS giống Shizuku
+                // để Android gỡ ngay thông báo "Đã kết nối gỡ lỗi không dây" trên thanh trạng thái.
                 val cmd = EngineDaemonMain.bootstrapCommand(appContext)
-                execDirectOnAdb(mgr, cmd)
+                val bootRes = execDirectOnAdb(mgr, cmd)
+                runCatching { mgr.disconnect() }
+                if (bootRes == null) {
+                    return@withLock false
+                }
 
                 // Chờ tối đa 3 giây để EngineDaemonMain sẵn sàng
                 repeat(35) { step ->
@@ -484,20 +524,26 @@ object BuiltInWirelessAdb {
                 if (alive) EngineBinderProvider.notifyStateChanged()
                 return@withLock alive
             } finally {
+                runCatching { mgr.disconnect() }
                 _state.update { it.copy(connecting = false) }
             }
         }
     }
 
     /**
-     * Thực thi một lệnh trực tiếp qua luồng `AdbStream` khi `EngineDaemonMain` chưa kịp lên.
+     * Thực thi một lệnh trực tiếp qua luồng `AdbStream` khi `EngineDaemonMain` chưa kịp lên,
+     * rồi đóng ngay socket TLS để không treo thông báo "Đã kết nối gỡ lỗi không dây".
      */
     suspend fun execViaWirelessAdb(context: Context, command: String): ShellResult? = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         connectMutex.withLock {
             val mgr = getManager(appContext)
-            if (!ensureAdbConnected(appContext, mgr)) return@withLock null
-            execDirectOnAdb(mgr, command)
+            try {
+                if (!ensureAdbConnected(appContext, mgr)) return@withLock null
+                execDirectOnAdb(mgr, command)
+            } finally {
+                runCatching { mgr.disconnect() }
+            }
         }
     }
 
@@ -571,31 +617,51 @@ object BuiltInWirelessAdb {
         return false
     }
 
-    private fun execDirectOnAdb(mgr: AbsAdbConnectionManager, command: String): ShellResult? {
+    private suspend fun execDirectOnAdb(
+        mgr: AbsAdbConnectionManager,
+        command: String,
+        timeoutMs: Long = 6_000L,
+    ): ShellResult? {
         val marker = "__AKB_EXIT_"
         val wrapped = "{ $command\n}; echo \"\n$marker\$?\""
         return try {
-            mgr.openStream("shell:$wrapped").use { stream ->
-                val reader = stream.openInputStream().bufferedReader(StandardCharsets.UTF_8)
-                val outLines = mutableListOf<String>()
-                var exitCode = 0
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    val markerIdx = line.indexOf(marker)
-                    if (markerIdx >= 0) {
-                        if (markerIdx > 0) {
-                            outLines.add(line.substring(0, markerIdx))
-                        }
-                        val codeStr = line.substring(markerIdx + marker.length).trim()
-                        exitCode = codeStr.toIntOrNull() ?: 0
-                        break
-                    }
-                    outLines.add(line)
-                }
-                val stdout = outLines.joinToString("\n").trimEnd('\r', '\n')
-                ShellResult(exitCode, stdout, "")
+            val stream = withTimeoutOrNull(timeoutMs) {
+                withContext(Dispatchers.IO) { mgr.openStream("shell:$wrapped") }
+            } ?: run {
+                runCatching { mgr.disconnect() }
+                return null
             }
-        } catch (t: Throwable) {
+            val result = withTimeoutOrNull(timeoutMs) {
+                withContext(Dispatchers.IO) {
+                    stream.use { s ->
+                        val reader = s.openInputStream().bufferedReader(StandardCharsets.UTF_8)
+                        val outLines = mutableListOf<String>()
+                        var exitCode = 0
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            val markerIdx = line.indexOf(marker)
+                            if (markerIdx >= 0) {
+                                if (markerIdx > 0) {
+                                    outLines.add(line.substring(0, markerIdx))
+                                }
+                                val codeStr = line.substring(markerIdx + marker.length).trim()
+                                exitCode = codeStr.toIntOrNull() ?: 0
+                                break
+                            }
+                            outLines.add(line)
+                        }
+                        val stdout = outLines.joinToString("\n").trimEnd('\r', '\n')
+                        ShellResult(exitCode, stdout, "")
+                    }
+                }
+            }
+            if (result == null) {
+                runCatching { stream.close() }
+                runCatching { mgr.disconnect() }
+            }
+            result
+        } catch (_: Throwable) {
+            runCatching { mgr.disconnect() }
             null
         }
     }
@@ -1039,6 +1105,7 @@ class WirelessAdbPairingService : Service() {
     }
 
     override fun onDestroy() {
+        BuiltInWirelessAdb.onPairingServiceDestroyed()
         runCatching {
             multicastLock?.let {
                 if (it.isHeld) it.release()
@@ -1089,6 +1156,11 @@ class WirelessAdbPairingReceiver : BroadcastReceiver() {
                 if (!cts.ok) {
                     com.aikeybridge.service.AssistOverlay.launch(appCtx)
                 }
+            }
+            BuiltInWirelessAdb.ACTION_LAUNCH_GEMINI -> {
+                val appCtx = context.applicationContext
+                com.aikeybridge.data.PermissionsReader.applyAssistantSecureSettingsFromApp(appCtx, "gemini")
+                com.aikeybridge.service.AssistOverlay.launch(appCtx)
             }
             BuiltInWirelessAdb.ACTION_REPLY_PAIRING_CODE -> {
                 val results = RemoteInput.getResultsFromIntent(intent)

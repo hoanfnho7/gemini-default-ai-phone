@@ -5,6 +5,7 @@ import com.aikeybridge.model.OverlayMic
 import com.aikeybridge.model.ShellWatch
 import java.util.Base64
 import kotlin.math.roundToInt
+import kotlinx.coroutines.sync.Mutex
 
 /**
  * Script nền chạy bằng quyền shell, cùng cơ chế với scripts/gemini.sh trong README:
@@ -14,6 +15,9 @@ import kotlin.math.roundToInt
 object WatchScript {
 
     const val PATH = "/data/local/tmp/akb-gemini.sh"
+
+    /** Khóa đồng bộ duy nhất toàn tiến trình khi cài đặt / dừng / khởi chạy `akb-gemini.sh`. */
+    val lifecycleMutex = Mutex()
 
     /**
      * @param dismissDelayMs chờ sau Back để trợ lý gốc nhả Micro; chỉ áp dụng cho khẩu lệnh.
@@ -33,8 +37,9 @@ object WatchScript {
         defaultNeedsOverlayMic: Boolean = true,
         overlayOwner: String? = mic?.owner,
     ): String {
+        val panelTokens = watch.panel.split('|').filter { it.isNotBlank() }
         val pattern = listOfNotNull(watch.panel, watch.button).joinToString("|")
-        val panelCase = watch.panel.split('|').filter { it.isNotBlank() }.joinToString("|") { "*$it*" }
+        val panelCase = panelTokens.joinToString("|") { "*${it.replace("$", "\\$")}*" }
         val dismiss = seconds(dismissDelayMs)
         val voiceTapMic = mic != null && (
             voiceAction == ActionMode.GEMINI_VOICE ||
@@ -55,17 +60,36 @@ object WatchScript {
         }
         val voiceOverlayGuard = !voiceTapMic && isGoogleOverlayAction(voiceAction)
         val buttonOverlayGuard = !buttonTapMic && isGoogleOverlayAction(buttonAction)
-        val splitPowerFromPanel = voiceAction != buttonAction && watch.panel.contains("CopilotPanelWindow")
-        val listenPattern = if (splitPowerFromPanel) {
-            listOfNotNull("Focus entering.*CopilotPanelWindow", watch.button).joinToString("|")
+        val useOriginOsPanelFlow = watch.panel.contains("CopilotPanelWindow") && (
+            voiceAction != buttonAction ||
+                voiceAction != ActionMode.DEFAULT ||
+                buttonAction != ActionMode.DEFAULT
+            )
+        val listenPattern = if (useOriginOsPanelFlow) {
+            val panelFocus = panelTokens.joinToString("|") { "Focus entering.*${it.replace("$", "\\$")}" }
+            listOfNotNull(panelFocus.ifBlank { null }, watch.button?.replace("$", "\\$")).joinToString("|")
         } else {
             pattern
         }
-        val voiceCmd = launchCommandFor(voiceAction, keyevent, defaultCommand)
-        val buttonCmd = launchCommandFor(buttonAction, keyevent, defaultCommand)
+        val voiceCmd = if (voiceTapMic) {
+            geminiVoiceLaunchCommand(keyevent)
+        } else {
+            launchCommandFor(voiceAction, keyevent, defaultCommand)
+        }
+        val buttonCmd = if (buttonTapMic) {
+            geminiVoiceLaunchCommand(keyevent)
+        } else {
+            launchCommandFor(buttonAction, keyevent, defaultCommand)
+        }
         val voiceRetryCmd = retryLaunchCommandFor(voiceAction, keyevent, defaultCommand)
         val buttonRetryCmd = retryLaunchCommandFor(buttonAction, keyevent, defaultCommand)
         val defaultKeyeventCmd = "input keyevent $keyevent"
+        val checkGeminiAlreadyOpen = activeMic != null ||
+            overlayOwner != null ||
+            voiceAction == ActionMode.GEMINI_SCREEN ||
+            buttonAction == ActionMode.GEMINI_SCREEN ||
+            voiceAction == ActionMode.GEMINI_VOICE ||
+            buttonAction == ActionMode.GEMINI_VOICE
         return buildString {
             appendLine("#!/system/bin/sh")
             appendLine("# AI Key Bridge — script nền (Shizuku/ADB). Bỏ qua HUP/INT/TERM để rút cáp không chết.")
@@ -81,7 +105,10 @@ object WatchScript {
             appendLine("cmd appops set com.aikeybridge SYSTEM_ALERT_WINDOW allow 2>/dev/null")
             appendLine("LOG='$eventLog'")
             appendLine("DIR=\"\${LOG%/*}\"")
-            appendLine("echo 1 > \"\$DIR/$ENABLED_FILE\" 2>/dev/null")
+            appendLine("for sf in \"\$LOG\" \"\$DIR/$ENABLED_FILE\" \"\$DIR/$ALIVE_FILE\" \"\$DIR/$STATE_FILE\" \"\$DIR/$TRACE_FILE\"; do")
+            appendLine("  [ \"\$(stat -c %u \"\$sf\" 2>/dev/null)\" = \"2000\" ] && rm -f \"\$sf\" 2>/dev/null")
+            appendLine("done")
+            appendLine("[ -f \"\$DIR/$ENABLED_FILE\" ] && echo 1 > \"\$DIR/$ENABLED_FILE\" 2>/dev/null")
             appendLine("echo 1 > '$TMP_ENABLED_PATH' 2>/dev/null")
             val extDir = eventLog.substringBeforeLast('/', "/sdcard/Android/data/com.aikeybridge/files")
             val engineB64 = Base64.getEncoder().encodeToString(
@@ -114,38 +141,68 @@ object WatchScript {
             appendLine("    timeout 2 settings put secure visual_query_accessibility_detection_enabled 1 2>/dev/null")
             appendLine("    a2=\$(timeout 2 settings get secure assistant 2>/dev/null)")
             appendLine("    v2=\$(timeout 2 settings get secure voice_interaction_service 2>/dev/null)")
-            appendLine("    if [ \"\$a2\" != \"\$GSVC\" ] || [ \"\$v2\" != \"\$GSVC\" ]; then")
+            appendLine("    s1b=\$(timeout 2 settings get secure assist_structure_enabled 2>/dev/null)")
+            appendLine("    s2b=\$(timeout 2 settings get secure assist_screenshot_enabled 2>/dev/null)")
+            appendLine("    if [ \"\$a2\" != \"\$GSVC\" ] || [ \"\$v2\" != \"\$GSVC\" ] || [ \"\$s1b\" = \"0\" ] || [ \"\$s2b\" = \"0\" ]; then")
             appendLine("      timeout 2 cmd activity broadcast -n com.aikeybridge/.shell.WirelessAdbPairingReceiver -a ${BuiltInWirelessAdb.ACTION_HEAL_ASSISTANT} --receiver-include-background >/dev/null 2>&1")
             appendLine("    fi")
             appendLine("  fi")
             appendLine("}")
             appendLine("# Chẩn đoán đọc được cả khi Shizuku đã chết: trạng thái lúc khởi động + nhịp còn sống mỗi ${ALIVE_INTERVAL_S}s.")
+            appendLine("# Chỉ ghi vào file đã do App UID tạo sẵn ([ -f ... ]) để không bao giờ đẻ file thuộc quyền UID 2000 trên FUSE.")
             appendLine(
-                "{ echo \"start \$(date '+%F %T') pid=\$\$ ppid=\$PPID uid=\$(id -u) ctx=\$(cat /proc/self/attr/current 2>/dev/null)\"; " +
+                "[ -f \"\$DIR/$STATE_FILE\" ] && { echo \"start \$(date '+%F %T') pid=\$\$ ppid=\$PPID uid=\$(id -u) ctx=\$(cat /proc/self/attr/current 2>/dev/null)\"; " +
                     "cat /proc/\$\$/cgroup; } > \"\$DIR/$STATE_FILE\" 2>/dev/null",
             )
-            appendLine("( while true; do date '+%F %T' > \"\$DIR/$ALIVE_FILE\" 2>/dev/null; sleep $ALIVE_INTERVAL_S; done ) </dev/null >/dev/null 2>&1 &")
+            appendLine("( while true; do [ -f \"\$DIR/$ALIVE_FILE\" ] && date '+%F %T' > \"\$DIR/$ALIVE_FILE\" 2>/dev/null; sleep $ALIVE_INTERVAL_S; done ) </dev/null >/dev/null 2>&1 &")
             if (activeMic != null) {
-                appendLine("# Toạ độ nút Micro của lớp phủ: ưu tiên tính theo dp (wm density + navigation_mode) từ mép phải/dưới")
-                appendLine("# vì thanh nhập FloatyActivity neo 2 nút phải cố định theo dp (Mic cách mép phải ~113dp),")
-                appendLine("# tránh chạm nhầm vào ô 'Hỏi Gemini' làm bật bàn phím trên màn rộng dp (X200 Ultra / 411dp) hoặc điều hướng 3 nút.")
+                appendLine("# Toạ độ nút Micro của lớp phủ: tính theo dp (wm density + navigation_mode) từ mép phải/dưới")
+                appendLine("# kèm cơ chế tự hiệu chuẩn (uiautomator dump 1 lần nếu chạm lệch làm bật bàn phím) cho mọi dòng máy & mọi bản cập nhật Gemini.")
                 appendLine("set -- \$(wm size | tail -1 | sed 's/.*: //; s/x/ /')")
-                appendLine("MX=\$((\$1 * ${permille(activeMic.x)} / 1000)); MY=\$((\$2 * ${permille(activeMic.y)} / 1000))")
+                appendLine("SW=\$1; SH=\$2")
+                appendLine("MX=\$((\$SW * ${permille(activeMic.x)} / 1000)); MY=\$((\$SH * ${permille(activeMic.y)} / 1000))")
                 appendLine("D=\$(wm density 2>/dev/null | tail -1 | sed 's/.*: //')")
+                appendLine("NAV=\$(settings get secure navigation_mode 2>/dev/null)")
                 appendLine("if [ -n \"\$D\" ] && [ \"\$D\" -gt 0 ] 2>/dev/null; then")
-                appendLine("  MX=\$((\$1 - 113 * D / 160))")
-                appendLine("  if [ \"\$(settings get secure navigation_mode 2>/dev/null)\" = \"0\" ]; then")
-                appendLine("    MY=\$((\$2 - 80 * D / 160))")
+                appendLine("  MX=\$((\$SW - 113 * D / 160))")
+                appendLine("  if [ \"\$NAV\" = \"0\" ]; then")
+                appendLine("    MY=\$((\$SH - 88 * D / 160))")
                 appendLine("  else")
-                appendLine("    MY=\$((\$2 - 48 * D / 160))")
+                appendLine("    MY=\$((\$SH - 64 * D / 160))")
                 appendLine("  fi")
                 appendLine("fi")
+                appendLine("MIC_CACHE='/data/local/tmp/akb-mic-pos'")
+                appendLine("MIC_KEY=\"\${SW}x\${SH}_\${D}_\${NAV}\"")
+                appendLine("if [ -f \"\$MIC_CACHE\" ]; then")
+                appendLine("  read -r _ck _cx _cy < \"\$MIC_CACHE\" 2>/dev/null")
+                appendLine("  if [ \"\$_ck\" = \"\$MIC_KEY\" ] && [ \"\$_cx\" -gt 0 ] 2>/dev/null && [ \"\$_cy\" -gt 0 ] 2>/dev/null; then")
+                appendLine("    MX=\$_cx; MY=\$_cy")
+                appendLine("  fi")
+                appendLine("fi")
+                appendLine("calibrate_mic() {")
+                appendLine("  timeout 3 uiautomator dump /data/local/tmp/akb-ui.xml >/dev/null 2>&1 || return 1")
+                appendLine("  _pkg_re='package=\"com\\.google\\.android\\.(googlequicksearchbox|apps\\.bard)\"'")
+                appendLine("  _node=\$(tr '<' '\\n' < /data/local/tmp/akb-ui.xml 2>/dev/null | grep -E \"\$_pkg_re\" | grep -E 'resource-id=\"[^\"]*mic_button\"' | head -n 1)")
+                appendLine("  [ -z \"\$_node\" ] && _node=\$(tr '<' '\\n' < /data/local/tmp/akb-ui.xml 2>/dev/null | grep -E \"\$_pkg_re\" | grep -iE 'content-desc=\"[^\"]*(micr|voice|nói|giọng|speak)' | head -n 1)")
+                appendLine("  rm -f /data/local/tmp/akb-ui.xml 2>/dev/null")
+                appendLine("  [ -z \"\$_node\" ] && return 1")
+                appendLine("  _b=\$(echo \"\$_node\" | sed -n 's/.*bounds=\"\\[\\([0-9]*\\),\\([0-9]*\\)\\]\\[\\([0-9]*\\),\\([0-9]*\\)\\]\".*/\\1 \\2 \\3 \\4/p')")
+                appendLine("  set -- \$_b")
+                appendLine("  if [ \"\$#\" -eq 4 ] && [ \"\$3\" -gt \"\$1\" ] 2>/dev/null && [ \"\$4\" -gt \"\$2\" ] 2>/dev/null; then")
+                appendLine("    _nx=\$(( (\$1 + \$3) / 2 )); _ny=\$(( (\$2 + \$4) / 2 ))")
+                appendLine("    if [ \"\$SH\" -gt 0 ] 2>/dev/null && [ \"\$_ny\" -le \$((SH / 2)) ]; then return 1; fi")
+                appendLine("    MX=\$_nx; MY=\$_ny")
+                appendLine("    echo \"\$MIC_KEY \$MX \$MY\" > \"\$MIC_CACHE\" 2>/dev/null")
+                appendLine("    return 0")
+                appendLine("  fi")
+                appendLine("  return 1")
+                appendLine("}")
             }
             appendLine("while true; do")
             appendLine("  logcat -b events -c")
             appendLine("  line=\$(logcat -b events -e '$listenPattern' -m 1)")
             appendLine("  [ -z \"\$line\" ] && { sleep 1; continue; }")
-            if (splitPowerFromPanel) {
+            if (useOriginOsPanelFlow) {
                 appendLine("  case \"\$line\" in")
                 appendLine("    *\"Focus leaving\"*) continue ;;")
                 appendLine("    $panelCase)")
@@ -171,18 +228,18 @@ object WatchScript {
                     buttonTapMic -> "[ \"\$kind\" = \"button\" ]"
                     else -> "false"
                 }
+                appendLine("      # Luôn xác nhận CopilotPanelWindow đã rời focus cho cả Micro BẬT lẫn TẮT để Jovi và Gemini không bao giờ hiện đè lên nhau.")
+                appendLine("      d=0")
+                appendLine("      while [ \$d -lt 5 ]; do")
+                appendLine("        if ! timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*CopilotPanelWindow'; then break; fi")
+                appendLine("        input keyevent 4")
+                appendLine("        sleep 0.08")
+                appendLine("        d=\$((d + 1))")
+                appendLine("      done")
                 appendLine("      if $micWaitCond; then")
                 appendLine("        sleep $dismiss")
-                appendLine("      else")
-                appendLine("        # Xác nhận CopilotPanelWindow đã rời focus (last_trig ở trên đã ăn ~50ms song song rồi); nếu còn mở (game nặng/màn ngang) thì Back thêm.")
-                appendLine("        d=0")
-                appendLine("        while [ \$d -lt 5 ]; do")
-                appendLine("          if ! timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*CopilotPanelWindow'; then break; fi")
-                appendLine("          input keyevent 4")
-                appendLine("          sleep 0.08")
-                appendLine("          d=\$((d + 1))")
-                appendLine("        done")
-                appendLine("        if $ctsFastDismissCond; then sleep 0.12; fi")
+                appendLine("      elif $ctsFastDismissCond; then")
+                appendLine("        sleep 0.12")
                 appendLine("      fi")
                 appendLine("      ;;")
                 appendLine("    *) kind=button ;;")
@@ -191,34 +248,73 @@ object WatchScript {
                 appendLine("  case \"\$line\" in")
                 appendLine("    # Cửa sổ trợ lý gốc tự đóng cũng sinh dòng có tên nó: bỏ qua, không mở trợ lý ngoài ý muốn.")
                 appendLine("    *\"Focus leaving\"*) continue ;;")
-                appendLine("    $panelCase) input keyevent 4; kind=voice; sleep $dismiss ;;")
+                if (watch.panel.contains("CopilotPanelWindow")) {
+                    appendLine("    $panelCase)")
+                    appendLine("      input keyevent 4")
+                    appendLine("      kind=voice")
+                    appendLine("      d=0")
+                    appendLine("      while [ \$d -lt 5 ]; do")
+                    appendLine("        if ! timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*CopilotPanelWindow'; then break; fi")
+                    appendLine("        input keyevent 4")
+                    appendLine("        sleep 0.08")
+                    appendLine("        d=\$((d + 1))")
+                    appendLine("      done")
+                    appendLine("      sleep $dismiss")
+                    appendLine("      ;;")
+                } else {
+                    appendLine("    $panelCase) input keyevent 4; kind=voice; sleep $dismiss ;;")
+                }
                 appendLine("    *) kind=button ;;")
                 appendLine("  esac")
             }
+            if (checkGeminiAlreadyOpen) {
+                val overlayWin = activeMic?.window ?: "FloatyActivity"
+                appendLine("  _already_open=0")
+                appendLine("  timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*$overlayWin' && _already_open=1")
+            }
+            if (activeMic != null) {
+                appendLine("  _used_assist_bc=0")
+            }
             if (voiceCmd == defaultKeyeventCmd && buttonCmd == defaultKeyeventCmd) {
-                appendLine("  if dumpsys power 2>/dev/null | grep -q 'mWakefulness=Awake'; then")
+                if (checkGeminiAlreadyOpen) {
+                    appendLine("  if [ \"\$_already_open\" = \"1\" ]; then")
+                    appendLine("    :")
+                    appendLine("  elif dumpsys power 2>/dev/null | grep -q 'mWakefulness=Awake'; then")
+                } else {
+                    appendLine("  if dumpsys power 2>/dev/null | grep -q 'mWakefulness=Awake'; then")
+                }
                 appendLine("    input keyevent $keyevent")
                 appendLine("  else")
                 appendLine("    input keyevent 224")
                 appendLine("    sleep 0.5")
                 appendLine("    input keyevent $keyevent")
                 appendLine("  fi")
-                appendLine("  echo \"\$(date +%T) \$kind · đã gửi phím $keyevent\" > \"\$DIR/$TRACE_FILE\" 2>/dev/null")
+                appendLine("  [ -f \"\$DIR/$TRACE_FILE\" ] && echo \"\$(date +%T) \$kind · đã gửi phím $keyevent\" > \"\$DIR/$TRACE_FILE\" 2>/dev/null")
             } else {
                 appendLine("  if ! dumpsys power 2>/dev/null | grep -q 'mWakefulness=Awake'; then")
                 appendLine("    input keyevent 224")
                 appendLine("    sleep 0.5")
                 appendLine("  fi")
-                if (voiceCmd == buttonCmd) {
-                    appendLine("  $voiceCmd")
+                val guardedVoiceCmd = if (checkGeminiAlreadyOpen && (voiceCmd == defaultKeyeventCmd || voiceTapMic)) {
+                    "if [ \"\$_already_open\" != \"1\" ]; then $voiceCmd; fi"
+                } else {
+                    voiceCmd
+                }
+                val guardedButtonCmd = if (checkGeminiAlreadyOpen && (buttonCmd == defaultKeyeventCmd || buttonTapMic)) {
+                    "if [ \"\$_already_open\" != \"1\" ]; then $buttonCmd; fi"
+                } else {
+                    buttonCmd
+                }
+                if (guardedVoiceCmd == guardedButtonCmd) {
+                    appendLine("  $guardedVoiceCmd")
                 } else {
                     appendLine("  if [ \"\$kind\" = \"voice\" ]; then")
-                    appendLine("    $voiceCmd")
+                    appendLine("    $guardedVoiceCmd")
                     appendLine("  else")
-                    appendLine("    $buttonCmd")
+                    appendLine("    $guardedButtonCmd")
                     appendLine("  fi")
                 }
-                appendLine("  echo \"\$(date +%T) \$kind · đã gọi hành động\" > \"\$DIR/$TRACE_FILE\" 2>/dev/null")
+                appendLine("  [ -f \"\$DIR/$TRACE_FILE\" ] && echo \"\$(date +%T) \$kind · đã gọi hành động\" > \"\$DIR/$TRACE_FILE\" 2>/dev/null")
             }
             if (activeMic != null) {
                 val onlyKind = when {
@@ -231,33 +327,50 @@ object WatchScript {
                     appendLine("  if [ \"\$kind\" = \"$onlyKind\" ]; then")
                 }
                 val focused = "timeout 2 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*${activeMic.window}'"
-                appendLine("$indent  # Chỉ chạm khi lớp phủ đã giữ focus và đứng yên: chạm lúc lớp phủ còn trượt lên là trúng ô nhập chữ,")
-                appendLine("$indent  # chạm khi chưa hiện là trúng app bên dưới. timeout để script không kẹt và bỏ lỡ lần gọi sau.")
+                appendLine("$indent  # Chỉ chạm khi lớp phủ đã giữ focus và đứng yên: nếu vừa gọi qua launchAssist (broadcast) thì Micro đã bật sẵn")
+                appendLine("$indent  # và không bung bàn phím; nếu gọi qua keyevent 219 (khi app bị kill / retry) thì dập bàn phím 10x80ms rồi chạm Micro.")
                 appendLine("$indent  i=0")
                 appendLine("$indent  while [ \$i -lt $MIC_TRIES ]; do")
                 appendLine("$indent    if $focused; then")
-                appendLine("$indent      sleep ${seconds(MIC_SETTLE_MS)}")
-                appendLine("$indent      if timeout 2 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'; then")
-                appendLine("$indent        input keyevent 4; sleep 0.4")
+                appendLine("$indent      if [ \"\$_used_assist_bc\" = \"1\" ]; then")
+                appendLine("$indent        sleep 0.25")
+                appendLine("$indent        timeout 1 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true' && input keyevent 4")
+                appendLine("$indent        [ -f \"\$DIR/$TRACE_FILE\" ] && echo \"\$(date +%T) lớp phủ + Micro (launchAssist)\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
+                appendLine("$indent        break")
                 appendLine("$indent      fi")
-                appendLine("$indent      $focused && timeout 2 input tap \$MX \$MY && echo \"\$(date +%T) chạm Micro\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
+                appendLine("$indent      _kb=0; _kc=0")
+                appendLine("$indent      while [ \$_kc -lt 10 ]; do")
+                appendLine("$indent        sleep 0.08")
+                appendLine("$indent        if timeout 1 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'; then")
+                appendLine("$indent          input keyevent 4; _kb=1; break")
+                appendLine("$indent        fi")
+                appendLine("$indent        _kc=\$((_kc + 1))")
+                appendLine("$indent      done")
+                appendLine("$indent      if [ \"\$_kb\" = \"1\" ]; then sleep 0.25; else sleep 0.15; fi")
+                appendLine("$indent      if [ \"\$_already_open\" = \"1\" ] && timeout 1 dumpsys audio 2>/dev/null | grep -q 'pack:com.google.android.googlequicksearchbox'; then")
+                appendLine("$indent        [ -f \"\$DIR/$TRACE_FILE\" ] && echo \"\$(date +%T) giữ nguyên Micro đang nghe\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
+                appendLine("$indent      else")
+                appendLine("$indent        $focused && timeout 2 input tap \$MX \$MY && [ -f \"\$DIR/$TRACE_FILE\" ] && echo \"\$(date +%T) chạm Micro (\$MX,\$MY)\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
+                appendLine("$indent      fi")
                 appendLine("$indent      sleep 0.35")
                 appendLine("$indent      if timeout 2 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'; then")
-                appendLine("$indent        input keyevent 4; sleep 0.4")
-                appendLine("$indent        $focused && timeout 2 input tap \$MX \$MY && echo \"\$(date +%T) đóng bàn phím & chạm lại Micro\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
-                appendLine("$indent        sleep 0.35; timeout 2 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true' && input keyevent 4")
+                appendLine("$indent        input keyevent 4; sleep 0.3")
+                appendLine("$indent        calibrate_mic && [ -f \"\$DIR/$TRACE_FILE\" ] && echo \"\$(date +%T) tự hiệu chuẩn Micro (\$MX,\$MY)\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
+                appendLine("$indent        $focused && timeout 2 input tap \$MX \$MY && [ -f \"\$DIR/$TRACE_FILE\" ] && echo \"\$(date +%T) đóng bàn phím & chạm lại Micro (\$MX,\$MY)\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
+                appendLine("$indent        sleep 0.25; timeout 2 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true' && input keyevent 4")
                 appendLine("$indent      fi")
                 appendLine("$indent      break")
                 appendLine("$indent    fi")
+                appendLine("$indent    if timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*VivoGlobalActionsDialogPlugin'; then break; fi")
                 appendLine("$indent    [ \$i -eq 6 ] && heal_assist")
-                appendLine("$indent    # Dọn đa nhiệm giết cả dịch vụ trợ lý của Google; phím đầu tới lúc nó đang chạy lại thì bị bỏ qua.")
-                appendLine("$indent    [ \$i -eq $MIC_RESEND_AT ] && timeout 2 input keyevent $keyevent && echo \"\$(date +%T) gửi lại phím $keyevent\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
+                appendLine("$indent    # Dọn đa nhiệm giết cả dịch vụ trợ lý của Google (hoặc broadcast bị chặn): chuyển sang gửi phím trực tiếp.")
+                appendLine("$indent    [ \$i -eq $MIC_RESEND_AT ] && { _used_assist_bc=0; timeout 2 input keyevent $keyevent; } && [ -f \"\$DIR/$TRACE_FILE\" ] && echo \"\$(date +%T) gửi lại phím $keyevent\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
                 if (activeMic.owner != null) {
                     appendLine("$indent    [ \$i -eq 13 ] && heal_assist")
                     appendLine("$indent    # App trợ lý có lúc kẹt, từ chối mọi lời gọi (\"Invocation source … is not enabled\") tới khi khởi động lại.")
                     appendLine(
-                        "$indent    [ \$i -eq $MIC_RESET_AT ] && timeout 3 am force-stop ${activeMic.owner} && sleep 1 && timeout 2 input keyevent $keyevent && " +
-                            "echo \"\$(date +%T) khởi động lại ${activeMic.owner}, gửi lại phím\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null",
+                        "$indent    [ \$i -eq $MIC_RESET_AT ] && { _used_assist_bc=0; timeout 3 am force-stop ${activeMic.owner} && sleep 1 && timeout 2 input keyevent $keyevent; } && " +
+                            "[ -f \"\$DIR/$TRACE_FILE\" ] && echo \"\$(date +%T) khởi động lại ${activeMic.owner}, gửi lại phím\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null",
                     )
                 }
                 appendLine("$indent    sleep 0.2; i=\$((i + 1))")
@@ -287,18 +400,32 @@ object WatchScript {
                 appendLine("$indent  j=0")
                 appendLine("$indent  while [ \$j -lt 18 ]; do")
                 appendLine("$indent    focus=\$(timeout 1 dumpsys window displays 2>/dev/null | grep 'mCurrentFocus=')")
-                appendLine("$indent    if [ \"\${focus#*Omnient}\" != \"\$focus\" ] || [ \"\${focus#*FloatyActivity}\" != \"\$focus\" ] || [ \"\${focus#*googlequicksearchbox}\" != \"\$focus\" ]; then break; fi")
+                appendLine("$indent    if [ \"\${focus#*FloatyActivity}\" != \"\$focus\" ]; then")
+                appendLine("$indent      # Google App bản mới tự bung bàn phím khi nhận keyevent 219 (~200ms): dò 10 nhịp x 80ms + kiểm tra lại sau 250ms.")
+                appendLine("$indent      _kc=0")
+                appendLine("$indent      while [ \$_kc -lt 10 ]; do")
+                appendLine("$indent        sleep 0.08")
+                appendLine("$indent        if timeout 1 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'; then")
+                appendLine("$indent          input keyevent 4; break")
+                appendLine("$indent        fi")
+                appendLine("$indent        _kc=\$((_kc + 1))")
+                appendLine("$indent      done")
+                appendLine("$indent      sleep 0.25")
+                appendLine("$indent      timeout 1 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true' && input keyevent 4")
+                appendLine("$indent      break")
+                appendLine("$indent    fi")
+                appendLine("$indent    if [ \"\${focus#*Omnient}\" != \"\$focus\" ] || [ \"\${focus#*LensientActivity}\" != \"\$focus\" ] || [ \"\${focus#*VisProcessSplitEntrypoint}\" != \"\$focus\" ]; then break; fi")
                 appendLine("$indent    if [ \"\${focus#*VivoGlobalActionsDialogPlugin}\" != \"\$focus\" ]; then break; fi")
                 appendLine("$indent    if [ \$j -eq 8 ]; then")
                 appendLine("$indent      heal_assist")
                 appendLine("$indent      $retryCmd")
-                appendLine("$indent      echo \"\$(date +%T) \$kind · gọi lại sau khi kiểm tra trợ lý\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
+                appendLine("$indent      [ -f \"\$DIR/$TRACE_FILE\" ] && echo \"\$(date +%T) \$kind · gọi lại sau khi kiểm tra trợ lý\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
                 appendLine("$indent    fi")
                 appendLine("$indent    if [ \$j -eq 13 ]; then")
                 appendLine("$indent      heal_assist")
                 appendLine("$indent      timeout 3 am force-stop com.google.android.googlequicksearchbox && sleep 1")
                 appendLine("$indent      $retryCmd")
-                appendLine("$indent      echo \"\$(date +%T) \$kind · khởi động lại Google & gọi lại\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
+                appendLine("$indent      [ -f \"\$DIR/$TRACE_FILE\" ] && echo \"\$(date +%T) \$kind · khởi động lại Google & gọi lại\" >> \"\$DIR/$TRACE_FILE\" 2>/dev/null")
                 appendLine("$indent    fi")
                 appendLine("$indent    sleep 0.2; j=\$((j + 1))")
                 appendLine("$indent  done")
@@ -306,7 +433,7 @@ object WatchScript {
                     appendLine("  fi")
                 }
             }
-            appendLine("  echo \"\$(date +%s) \$kind\" >> \"\$LOG\" 2>/dev/null")
+            appendLine("  [ -f \"\$LOG\" ] && [ \"\$(stat -c %u \"\$LOG\" 2>/dev/null)\" != \"2000\" ] && echo \"\$(date +%s) \$kind\" >> \"\$LOG\" 2>/dev/null")
             appendLine("  sleep 0.5")
             appendLine("done")
         }
@@ -314,6 +441,11 @@ object WatchScript {
 
     private const val CTS_ACTIVITY_CMD =
         "am start --user 0 --activity-no-animation -a com.aikeybridge.action.CTS -n com.aikeybridge/.LaunchActivity --es action_mode GOOGLE_CTS --ez from_script true >/dev/null 2>&1"
+
+    private fun geminiVoiceLaunchCommand(keyevent: Int): String =
+        "if pidof com.aikeybridge >/dev/null 2>&1; then _used_assist_bc=1; " +
+            "cmd activity broadcast -n com.aikeybridge/.shell.WirelessAdbPairingReceiver -a ${BuiltInWirelessAdb.ACTION_LAUNCH_GEMINI} --receiver-include-background >/dev/null 2>&1; " +
+            "else _used_assist_bc=0; input keyevent $keyevent; fi"
 
     private fun launchCommandFor(mode: ActionMode, keyevent: Int, defaultCommand: String? = null): String = when (mode) {
         ActionMode.GOOGLE_CTS ->
@@ -367,10 +499,10 @@ object WatchScript {
      * Mẫu "[s]h", "[l]ogcat" để grep không khớp vào chính dòng lệnh này.
      */
     fun stopCommand(): String =
-        ": > $TMP_ENABLED_PATH 2>/dev/null; " +
+        "ps -A -o PID,ARGS | grep -E '$STOP_PATTERN' | while read pid rest; do kill -9 \$pid; done; " +
+            ": > $TMP_ENABLED_PATH 2>/dev/null; " +
             ": > /sdcard/Android/data/com.aikeybridge/files/$ENABLED_FILE 2>/dev/null; " +
-            ": > /sdcard/Android/data/com.aikeybridge/files/$ALIVE_FILE 2>/dev/null; " +
-            "ps -A -o PID,ARGS | grep -E '$STOP_PATTERN' | while read pid rest; do kill -9 \$pid; done"
+            ": > /sdcard/Android/data/com.aikeybridge/files/$ALIVE_FILE 2>/dev/null"
 
     /** In ra "pid args" nếu script đang chạy; rỗng nếu không. */
     fun statusCommand(): String = "ps -A -o PID,ARGS | grep '[a]kb-gemini.sh'"

@@ -7,6 +7,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.SystemClock
+import com.aikeybridge.shell.ShizukuShell
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
  * Mở trợ lý mặc định như khi giữ nút nguồn: SearchManager.launchAssist (API ẩn, thanh hệ thống gọi).
@@ -15,11 +20,56 @@ import android.os.SystemClock
  */
 object AssistOverlay {
 
+    private val shellScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     /**
      * Mở lớp phủ trợ lý mặc định (Gemini FloatyActivity khi Google là trợ lý mặc định).
      */
     fun launch(context: Context): LaunchOutcome =
         launchWithBundle(context, Bundle(), "launchAssist")
+
+    /**
+     * Mở lớp phủ Gemini tuân thủ đúng trạng thái Micro (`wantMic`):
+     * - `wantMic = true`: dùng `SearchManager.launchAssist(Bundle())` (mở `FloatyActivity` kèm Micro bật sẵn).
+     * - `wantMic = false`: nếu có Engine/Shizuku thì gửi `input keyevent 219` + dập bàn phím nhanh để giữ Micro TẮT;
+     *   nếu không có Engine/Shizuku thì vẫn chỉ gọi `launchAssist` (tuyệt đối không mở app Gemini toàn màn hình).
+     */
+    fun launchGemini(context: Context, wantMic: Boolean): LaunchOutcome {
+        if (wantMic) {
+            return launch(context)
+        }
+        val appCtx = context.applicationContext
+        if (ShizukuShell.isEngineOrShizukuReady(appCtx)) {
+            shellScope.launch {
+                val sh = ShizukuShell(appCtx)
+                try {
+                    val cmd =
+                        "if ! timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*FloatyActivity'; then " +
+                            "input keyevent 219; " +
+                            "fi; " +
+                            "i=0; while [ \$i -lt 15 ]; do " +
+                            "if timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*FloatyActivity'; then " +
+                            "_kc=0; while [ \$_kc -lt 10 ]; do sleep 0.08; " +
+                            "if timeout 1 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'; then input keyevent 4; break; fi; " +
+                            "_kc=\$((_kc + 1)); done; " +
+                            "sleep 0.25; " +
+                            "if timeout 1 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'; then input keyevent 4; fi; " +
+                            "break; fi; " +
+                            "sleep 0.1; i=\$((i + 1)); done"
+                    sh.exec(cmd)
+                } finally {
+                    sh.close()
+                }
+            }
+            return LaunchOutcome(true, "shell keyevent 219 · micro: tắt")
+        }
+        val assist = launch(context)
+        return if (assist.ok) {
+            LaunchOutcome(true, "launchAssist (thiếu Engine/Shizuku để giữ Micro tắt)")
+        } else {
+            assist
+        }
+    }
 
     /**
      * Mở trực tiếp giao diện Google Circle to Search (OmnientActivity - khoanh tròn tìm kiếm / dịch màn hình).

@@ -22,7 +22,9 @@ class WatchScriptTest {
         assertTrue(script.contains("logcat -b events -e 'CopilotPanelWindow|ACTION_BUTTON_TO_START_FUNCTIONS' -m 1"))
         // Trợ lý gốc tự đóng cũng sinh dòng có tên cửa sổ: không được coi là vừa gọi.
         assertTrue(script.indexOf("*\"Focus leaving\"*) continue ;;") in 0 until script.indexOf("*CopilotPanelWindow*)"))
-        assertTrue(script.contains("*CopilotPanelWindow*) input keyevent 4; kind=voice; sleep 0.5 ;;"))
+        assertTrue(script.contains("*CopilotPanelWindow*)"))
+        assertTrue(script.contains("mCurrentFocus=.*CopilotPanelWindow"))
+        assertTrue(script.contains("sleep 0.5"))
         assertTrue(script.contains("*) kind=button ;;"))
         assertTrue(script.contains("grep -q 'mWakefulness=Awake'"))
         assertTrue(script.contains("input keyevent 224"))
@@ -41,7 +43,7 @@ class WatchScriptTest {
         assertEquals("if dumpsys power 2>/dev/null | grep -q 'mWakefulness=Awake'; then", lines[esac + 1])
         assertEquals("input keyevent 231", lines[esac + 2])
         // Khẩu lệnh dùng độ trễ của cấu hình.
-        assertTrue(script.contains("kind=voice; sleep 0.7 ;;"))
+        assertTrue(script.contains("sleep 0.7"))
     }
 
     @Test
@@ -50,18 +52,22 @@ class WatchScriptTest {
         val script = WatchScript.content(watch, 219, log, mic = mic)
 
         assertTrue(script.contains("set -- \$(wm size | tail -1 | sed 's/.*: //; s/x/ /')"))
-        assertTrue(script.contains("MX=\$((\$1 * 686 / 1000)); MY=\$((\$2 * 940 / 1000))"))
-        assertTrue(script.contains("MX=\$((\$1 - 113 * D / 160))"))
-        assertTrue(script.contains("MY=\$((\$2 - 80 * D / 160))"))
-        assertTrue(script.contains("MY=\$((\$2 - 48 * D / 160))"))
+        assertTrue(script.contains("MX=\$((\$SW * 686 / 1000)); MY=\$((\$SH * 940 / 1000))"))
+        assertTrue(script.contains("MX=\$((\$SW - 113 * D / 160))"))
+        assertTrue(script.contains("MY=\$((\$SH - 88 * D / 160))"))
+        assertTrue(script.contains("MY=\$((\$SH - 64 * D / 160))"))
+        assertTrue(script.contains("calibrate_mic()"))
         // Chạm khi lớp phủ chưa hiện là chạm vào app bên dưới (có thể là app ngân hàng); chạm lúc nó còn trượt lên
         // là trúng ô nhập chữ. Mọi lệnh có timeout để script không kẹt rồi bỏ lỡ lần gọi sau.
         val focused = "timeout 2 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*FloatyActivity'"
-        assertTrue(script.contains("    if $focused; then\n      sleep 0.6\n"))
+        assertTrue(script.contains(BuiltInWirelessAdb.ACTION_LAUNCH_GEMINI))
+        assertTrue(script.contains("if [ \"\$_used_assist_bc\" = \"1\" ]; then"))
+        assertTrue(script.contains("    if $focused; then\n"))
+        assertTrue(script.contains("      _kb=0; _kc=0\n      while [ \$_kc -lt 10 ]; do"))
         assertTrue(script.contains("      $focused && timeout 2 input tap \$MX \$MY"))
         assertTrue(script.contains("dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'"))
-        // Dọn đa nhiệm giết dịch vụ trợ lý của Google: chưa thấy lớp phủ thì gửi lại phím một lần.
-        assertTrue(script.contains("[ \$i -eq 7 ] && timeout 2 input keyevent 219"))
+        // Dọn đa nhiệm giết dịch vụ trợ lý của Google: chưa thấy lớp phủ thì hạ cờ broadcast và gửi lại phím một lần.
+        assertTrue(script.contains("[ \$i -eq 7 ] && { _used_assist_bc=0; timeout 2 input keyevent 219; }"))
         // Không khai báo gói trợ lý thì không dừng app nào.
         assertFalse(script.contains("am force-stop"))
 
@@ -69,10 +75,10 @@ class WatchScriptTest {
         val owned = WatchScript.content(watch, 219, log, mic = mic.copy(owner = "com.google.android.googlequicksearchbox"))
         assertTrue(
             owned.contains(
-                "[ \$i -eq 14 ] && timeout 3 am force-stop com.google.android.googlequicksearchbox && sleep 1 && timeout 2 input keyevent 219",
+                "[ \$i -eq 14 ] && { _used_assist_bc=0; timeout 3 am force-stop com.google.android.googlequicksearchbox && sleep 1 && timeout 2 input keyevent 219; }",
             ),
         )
-        assertTrue(script.indexOf("input tap") > script.indexOf("    input keyevent 219\n  fi"))
+        assertTrue(script.indexOf("input tap") > script.indexOf(BuiltInWirelessAdb.ACTION_LAUNCH_GEMINI))
         assertFalse(WatchScript.content(watch, 219, log).contains("input tap"))
     }
 
@@ -133,9 +139,9 @@ class WatchScriptTest {
         assertTrue(script.contains("DIR=\"\${LOG%/*}\""))
         assertFalse(script.contains("settings put global adb_wifi_enabled 1"))
         assertFalse(script.contains("com.aikeybridge.action.ANCHOR_ADB_WIFI"))
-        assertTrue(script.contains("echo 1 > \"\$DIR/script-enabled\" 2>/dev/null"))
+        assertTrue(script.contains("[ -f \"\$DIR/script-enabled\" ] && echo 1 > \"\$DIR/script-enabled\" 2>/dev/null"))
         assertTrue(script.contains("cat /proc/\$\$/cgroup; } > \"\$DIR/script-state.log\""))
-        assertTrue(script.contains("( while true; do date '+%F %T' > \"\$DIR/script-alive\" 2>/dev/null; sleep 30; done ) </dev/null >/dev/null 2>&1 &"))
+        assertTrue(script.contains("( while true; do [ -f \"\$DIR/script-alive\" ] && date '+%F %T' > \"\$DIR/script-alive\" 2>/dev/null; sleep 30; done ) </dev/null >/dev/null 2>&1 &"))
     }
 
     @Test
@@ -210,12 +216,13 @@ class WatchScriptTest {
             WatchScript.content(watch, 219, log, mic = mic, voiceAction = ActionMode.GOOGLE_CTS, buttonAction = ActionMode.GOOGLE_CTS),
             EngineDaemonMain.engineScriptContent("/storage/emulated/0/Android/data/com.aikeybridge/files"),
         )
-        val tokenRegex = Regex("\\b(do|done|then|fi|case|esac)\\b")
+        val tokenRegex = Regex("\\b(do|done|if|elif|then|fi|case|esac)\\b")
         for (script in scripts) {
             val codeLines = script.lines().filterNot { it.trimStart().startsWith("#") }
             val tokens = codeLines.flatMap { line -> tokenRegex.findAll(line).map { it.value } }
             assertEquals(tokens.count { it == "do" }, tokens.count { it == "done" })
-            assertEquals(tokens.count { it == "then" }, tokens.count { it == "fi" })
+            assertEquals(tokens.count { it == "if" }, tokens.count { it == "fi" })
+            assertEquals(tokens.count { it == "if" } + tokens.count { it == "elif" }, tokens.count { it == "then" })
             assertEquals(tokens.count { it == "case" }, tokens.count { it == "esac" })
         }
     }
@@ -256,9 +263,9 @@ class WatchScriptTest {
         assertTrue(daemon.contains("PID_FILE='/data/local/tmp/akb-engine.pid'"))
         assertTrue(daemon.contains("TMP_ENABLED='/data/local/tmp/akb-script-enabled'"))
         assertTrue(daemon.contains("if [ -n \"\$cur_pid\" ] && [ \"\$cur_pid\" != \"\$MY_PID\" ]; then break; fi"))
-        // Adaptive sleep: rảnh lúc sáng màn hình sleep 2, tắt màn hình sleep 10 & dãn watchdog 5 phút.
+        // Adaptive sleep: rảnh lúc sáng màn hình sleep 2, tắt màn hình sleep 4 & dãn watchdog 5 phút.
         assertTrue(daemon.contains("sleep 2"))
-        assertTrue(daemon.contains("sleep 10"))
+        assertTrue(daemon.contains("sleep 4"))
         assertTrue(daemon.contains("mWakefulness=Awake"))
         assertTrue(daemon.contains("heal_lim=3000"))
         // Watchdog 2 tầng: cmd role + settings put + broadcast ACTION_HEAL_ASSISTANT vượt shouldBlockShell.
@@ -274,9 +281,148 @@ class WatchScriptTest {
             buttonAction = ActionMode.GOOGLE_CTS,
         )
         assertTrue(ctsScript.contains("[ -z \"\$line\" ] && { sleep 1; continue; }"))
+        // Kể cả khi 2 nút cùng chọn GOOGLE_CTS vẫn phải dùng Focus entering và vòng xác nhận Jovi đóng.
+        assertTrue(ctsScript.contains("Focus entering.*CopilotPanelWindow"))
         assertTrue(ctsScript.contains("heal_assist"))
         assertTrue(ctsScript.contains("\${focus#*Omnient}"))
+        assertTrue(ctsScript.contains("\${focus#*LensientActivity}"))
+        assertFalse(ctsScript.contains("\${focus#*googlequicksearchbox}"))
         assertTrue(ctsScript.contains("am force-stop com.google.android.googlequicksearchbox"))
-        assertTrue(WatchScript.stopCommand().contains(WatchScript.TMP_ENABLED_PATH))
+        val stop = WatchScript.stopCommand()
+        assertTrue(stop.contains(WatchScript.TMP_ENABLED_PATH))
+        assertTrue(stop.indexOf("kill -9") < stop.indexOf(WatchScript.ALIVE_FILE))
+    }
+
+    @Test
+    fun vivoAppPermsNeverReportsNullWhenRequiredFieldIsFalse() {
+        val missingAutostart = com.aikeybridge.data.VivoAppPerms(
+            autostart = false,
+            floating = true,
+            lockScreen = null,
+            bgPopup = null,
+        )
+        assertEquals(false, missingAutostart.googleAllGranted)
+        assertEquals(false, missingAutostart.geminiAllGranted)
+
+        val allGranted = com.aikeybridge.data.VivoAppPerms(
+            autostart = true,
+            floating = true,
+            lockScreen = true,
+            bgPopup = true,
+        )
+        assertEquals(true, allGranted.googleAllGranted)
+        assertEquals(true, allGranted.geminiAllGranted)
+    }
+
+    @Test
+    fun wifiAutoReconnectAttemptsOncePerNetworkHandle() {
+        val now = 1_000_000_000L
+        // Chưa có Wi-Fi (handle == 0) thì không bao giờ thử.
+        assertFalse(WifiAutoReconnectJob.shouldAttemptForHandle(0L, 0L, 0L, now))
+        // Mạng Wi-Fi mới (handle khác) -> được phép thử ngay.
+        assertTrue(WifiAutoReconnectJob.shouldAttemptForHandle(101L, 0L, 0L, now))
+        assertTrue(WifiAutoReconnectJob.shouldAttemptForHandle(202L, 101L, now - 5_000L, now))
+        // Cùng 1 kết nối Wi-Fi (ví dụ quán cafe bấm Hủy) -> chặn lặp popup trong 12 giờ.
+        assertFalse(WifiAutoReconnectJob.shouldAttemptForHandle(101L, 101L, now - 60_000L, now))
+        // Sau 12 giờ mới cho phép thử lại.
+        assertTrue(WifiAutoReconnectJob.shouldAttemptForHandle(101L, 101L, now - 13L * 60 * 60 * 1000L, now))
+
+        // Ping-Pong PendingIntent: không bao giờ gài callback trùng mạng đang bật (tránh Android tự hủy sau 5s).
+        assertEquals(
+            PendingWatchMode.WAIT_WIFI,
+            WifiAutoReconnectJob.decidePendingWatchMode(hasWifiInternet = false, hasCellularInternet = true),
+        )
+        assertEquals(
+            PendingWatchMode.WAIT_WIFI,
+            WifiAutoReconnectJob.decidePendingWatchMode(hasWifiInternet = false, hasCellularInternet = false),
+        )
+        assertEquals(
+            PendingWatchMode.WAIT_CELLULAR,
+            WifiAutoReconnectJob.decidePendingWatchMode(hasWifiInternet = true, hasCellularInternet = false),
+        )
+        assertEquals(
+            PendingWatchMode.DEFER_WAIT_CELLULAR,
+            WifiAutoReconnectJob.decidePendingWatchMode(hasWifiInternet = true, hasCellularInternet = true),
+        )
+    }
+
+    @Test
+    fun regressionGuardsForBugs1Through8() {
+        val mic = com.aikeybridge.model.OverlayMic("FloatyActivity", 0.686f, 0.940f, "com.google.android.googlequicksearchbox")
+        // Bug #1: buttonRetryCmd phải dùng buttonAction (không copy-paste nhầm voiceAction)
+        val mixed = WatchScript.content(
+            watch = watch,
+            keyevent = 219,
+            eventLog = log,
+            mic = mic,
+            voiceAction = ActionMode.GOOGLE_CTS,
+            buttonAction = ActionMode.GEMINI_SCREEN,
+        )
+        assertTrue(mixed.contains("if [ \"\$kind\" = \"voice\" ]; then am start --user 0 --activity-no-animation -a com.aikeybridge.action.CTS"))
+        assertTrue(mixed.contains("; else input keyevent 219; fi"))
+
+        // Bug #3: kiểm tra FloatyActivity đã mở sẵn kể cả khi GEMINI_SCREEN không truyền overlayOwner
+        val screenOnly = WatchScript.content(
+            watch = watch,
+            keyevent = 219,
+            eventLog = log,
+            mic = null,
+            voiceAction = ActionMode.GEMINI_SCREEN,
+            buttonAction = ActionMode.GEMINI_SCREEN,
+            overlayOwner = null,
+        )
+        assertTrue(screenOnly.contains("mCurrentFocus=.*FloatyActivity' && _already_open=1"))
+
+        // Bug #8: calibrate_mic lọc đúng package Google/Gemini để tránh nhiễm tọa độ Gboard
+        val withMic = WatchScript.content(watch, 219, log, mic = mic)
+        assertTrue(withMic.contains("_pkg_re='package=\"com\\.google\\.android\\.(googlequicksearchbox|apps\\.bard)\"'"))
+
+        // Bug #2: LOCK_ALL_DEBUG_CMD tắt sạch cả 3 khóa
+        assertTrue(EngineDaemonMain.LOCK_ALL_DEBUG_CMD.contains("settings put global adb_enabled 0"))
+        assertTrue(EngineDaemonMain.LOCK_ALL_DEBUG_CMD.contains("settings put global adb_wifi_enabled 0"))
+        assertTrue(EngineDaemonMain.LOCK_ALL_DEBUG_CMD.contains("settings put global development_settings_enabled 0"))
+
+        // Bug #5: VIVO_QUERY_CMD kiểm tra cả com.aikeybridge
+        assertTrue(com.aikeybridge.data.PermissionsReader.VIVO_QUERY_CMD.contains("com\\.aikeybridge"))
+    }
+
+    @Test
+    fun regressionGuardsForRealDeviceBugs15And17() {
+        val bootAt = 1_000_000L
+        val now = 2_000_000L
+        // Bug #15: heartbeat cũ hơn 75s sau khi adbd restart phải trả false, mới <= 75s trả true
+        assertTrue(com.aikeybridge.ui.AppViewModel.isScriptHeartbeatFresh(now - 30_000L, now, bootAt))
+        assertTrue(com.aikeybridge.ui.AppViewModel.isScriptHeartbeatFresh(now - 75_000L, now, bootAt))
+        assertFalse(com.aikeybridge.ui.AppViewModel.isScriptHeartbeatFresh(now - 75_001L, now, bootAt))
+        assertFalse(com.aikeybridge.ui.AppViewModel.isScriptHeartbeatFresh(bootAt - 1L, now, bootAt))
+
+        // Bug #17: GEMINI_SCREEN dùng keyevent 219 + dò bàn phím 10x80ms + kiểm tra lại sau 250ms, KHÔNG gọi ACTION_LAUNCH_GEMINI
+        val screenOnly = WatchScript.content(
+            watch = watch,
+            keyevent = 219,
+            eventLog = log,
+            mic = null,
+            voiceAction = ActionMode.GEMINI_SCREEN,
+            buttonAction = ActionMode.GEMINI_SCREEN,
+            overlayOwner = "com.google.android.googlequicksearchbox",
+        )
+        assertFalse(screenOnly.contains(BuiltInWirelessAdb.ACTION_LAUNCH_GEMINI))
+        assertTrue(screenOnly.contains("while [ \$_kc -lt 10 ]; do"))
+        assertTrue(screenOnly.contains("sleep 0.08"))
+        assertTrue(screenOnly.contains("sleep 0.25"))
+
+        // Bug #17: GEMINI_VOICE ưu tiên broadcast ACTION_LAUNCH_GEMINI khi app sống và không tap ngược Micro
+        val mic = com.aikeybridge.model.OverlayMic("FloatyActivity", 0.686f, 0.940f, "com.google.android.googlequicksearchbox")
+        val voiceMode = WatchScript.content(
+            watch = watch,
+            keyevent = 219,
+            eventLog = log,
+            mic = mic,
+            voiceAction = ActionMode.GEMINI_VOICE,
+            buttonAction = ActionMode.GEMINI_VOICE,
+        )
+        assertTrue(voiceMode.contains(BuiltInWirelessAdb.ACTION_LAUNCH_GEMINI))
+        assertTrue(voiceMode.contains("_used_assist_bc=1"))
+        assertTrue(voiceMode.contains("if [ \"\$_already_open\" != \"1\" ]; then if pidof com.aikeybridge"))
     }
 }
