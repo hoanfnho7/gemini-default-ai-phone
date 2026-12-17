@@ -43,17 +43,17 @@ object AssistOverlay {
             shellScope.launch {
                 val sh = ShizukuShell(appCtx)
                 try {
+                    val focused = "timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*FloatyActivity'"
                     val cmd =
-                        "if ! timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*FloatyActivity'; then " +
-                            "input keyevent 219; " +
-                            "fi; " +
+                        "if ! $focused; then input keyevent 219; fi; " +
                             "i=0; while [ \$i -lt 15 ]; do " +
-                            "if timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*FloatyActivity'; then " +
+                            "if $focused; then " +
                             "_kc=0; while [ \$_kc -lt 10 ]; do sleep 0.08; " +
-                            "if timeout 1 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'; then input keyevent 4; break; fi; " +
+                            "if ! $focused; then break; fi; " +
+                            "if timeout 1 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'; then $focused && input keyevent 4; break; fi; " +
                             "_kc=\$((_kc + 1)); done; " +
                             "sleep 0.25; " +
-                            "if timeout 1 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'; then input keyevent 4; fi; " +
+                            "if $focused && timeout 1 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'; then $focused && input keyevent 4; fi; " +
                             "break; fi; " +
                             "sleep 0.1; i=\$((i + 1)); done"
                     sh.exec(cmd)

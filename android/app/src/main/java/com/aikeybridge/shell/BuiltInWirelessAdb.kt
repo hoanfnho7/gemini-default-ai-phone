@@ -29,6 +29,7 @@ import io.github.muntashirakon.adb.AbsAdbConnectionManager
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.nio.charset.StandardCharsets
 import java.security.KeyFactory
@@ -40,12 +41,14 @@ import java.security.Signature
 import java.security.cert.Certificate
 import java.security.cert.CertificateFactory
 import java.security.spec.PKCS8EncodedKeySpec
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -146,7 +149,7 @@ object BuiltInWirelessAdb {
             return object : AbsAdbConnectionManager() {
                 init {
                     setApi(Build.VERSION.SDK_INT)
-                    setTimeout(3, TimeUnit.SECONDS)
+                    setTimeout(4, TimeUnit.SECONDS)
                     setThrowOnUnauthorised(true)
                 }
 
@@ -154,6 +157,13 @@ object BuiltInWirelessAdb {
                 override fun getCertificate(): Certificate = cert
                 override fun getDeviceName(): String = "AIKeyBridge"
             }.also { managerInstance = it }
+        }
+    }
+
+    private fun resetManager() {
+        synchronized(this) {
+            runCatching { managerInstance?.disconnect() }
+            managerInstance = null
         }
     }
 
@@ -465,10 +475,20 @@ object BuiltInWirelessAdb {
         forceReconnect: Boolean = false,
     ): Boolean = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
-        if (!forceReconnect && EngineBinderProvider.isAlive(appContext)) return@withContext true
+        if (!forceReconnect &&
+            EngineBinderProvider.isAlive(appContext) &&
+            EngineBinderProvider.probeDaemonAlive(appContext, timeoutMs = 1_200L)
+        ) {
+            return@withContext true
+        }
 
         connectMutex.withLock {
-            if (!forceReconnect && EngineBinderProvider.isAlive(appContext)) return@withLock true
+            if (!forceReconnect &&
+                EngineBinderProvider.isAlive(appContext) &&
+                EngineBinderProvider.probeDaemonAlive(appContext, timeoutMs = 1_200L)
+            ) {
+                return@withLock true
+            }
 
             if (!forceReconnect) {
                 // Thử đánh thức daemon sẵn có trong RAM trước (trường hợp đã bật trong lần khởi động này)
@@ -483,16 +503,15 @@ object BuiltInWirelessAdb {
             }
 
             _state.update { it.copy(connecting = true) }
-            val mgr = getManager(appContext)
+            var activeMgr: AbsAdbConnectionManager? = null
             try {
                 if (forceReconnect) {
-                    runCatching { mgr.disconnect() }
+                    resetManager()
                     _state.update { it.copy(connectPort = -1) }
                 }
-                val connected = ensureAdbConnected(appContext, mgr, allowAutoEnableWifiAdb)
-                if (!connected) {
-                    return@withLock false
-                }
+                val mgr = ensureAdbConnected(appContext, allowAutoEnableWifiAdb, forceReconnect)
+                    ?: return@withLock false
+                activeMgr = mgr
 
                 setPaired(appContext, true)
 
@@ -524,7 +543,7 @@ object BuiltInWirelessAdb {
                 if (alive) EngineBinderProvider.notifyStateChanged()
                 return@withLock alive
             } finally {
-                runCatching { mgr.disconnect() }
+                runCatching { activeMgr?.disconnect() }
                 _state.update { it.copy(connecting = false) }
             }
         }
@@ -537,22 +556,25 @@ object BuiltInWirelessAdb {
     suspend fun execViaWirelessAdb(context: Context, command: String): ShellResult? = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         connectMutex.withLock {
-            val mgr = getManager(appContext)
+            var activeMgr: AbsAdbConnectionManager? = null
             try {
-                if (!ensureAdbConnected(appContext, mgr)) return@withLock null
+                val mgr = ensureAdbConnected(appContext) ?: return@withLock null
+                activeMgr = mgr
                 execDirectOnAdb(mgr, command)
             } finally {
-                runCatching { mgr.disconnect() }
+                runCatching { activeMgr?.disconnect() }
             }
         }
     }
 
     private suspend fun ensureAdbConnected(
         context: Context,
-        mgr: AbsAdbConnectionManager,
         allowAutoEnableWifiAdb: Boolean = false,
-    ): Boolean {
-        if (runCatching { mgr.isConnected }.getOrDefault(false)) return true
+        forceReconnect: Boolean = false,
+    ): AbsAdbConnectionManager? {
+        if (!forceReconnect) {
+            managerInstance?.takeIf { runCatching { it.isConnected }.getOrDefault(false) }?.let { return it }
+        }
         var wifiAdbOn = runCatching {
             Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) == 1
         }.getOrDefault(false)
@@ -565,56 +587,82 @@ object BuiltInWirelessAdb {
                 }.getOrDefault(false)
             }
         }
-        if (!wifiAdbOn && !_state.value.pairingActive) return false
+        if (!wifiAdbOn && !_state.value.pairingActive) return null
 
-        // Luôn quét mDNS tươi trước để tránh thử nhầm cổng cũ đã chết sau khi reboot hoặc tắt/bật Wi-Fi ADB.
+        // Quét mDNS dạng stream: thử từng cổng hợp lệ khi đổi mạng Wi-Fi mà không bỏ cuộc sớm nếu cổng đầu là cache cũ.
         repeat(2) { attempt ->
-            val timeoutMs = when {
+            val passTimeoutMs = when {
                 attempt == 0 && justAutoEnabled -> 5_500L
-                attempt == 0 -> 3_200L
-                else -> 2_200L
+                attempt == 0 -> 3_800L
+                else -> 2_500L
             }
-            val discovered = discoverServiceOnce(
-                context = context,
-                serviceType = SERVICE_TYPE_TLS_CONNECT,
-                timeoutMs = timeoutMs,
-            )
-            var host = discovered?.first.orEmpty()
-            var port = discovered?.second ?: -1
-            if (port > 0) {
-                _state.update { it.copy(connectHost = host, connectPort = port) }
-            } else if (attempt == 0 && _state.value.connectPort > 0) {
-                host = _state.value.connectHost
-                port = _state.value.connectPort
+            val channel = Channel<Pair<String, Int>>(Channel.UNLIMITED)
+            val watcher = LocalAdbMdns(context, SERVICE_TYPE_TLS_CONNECT) { host, port ->
+                if (port > 0) {
+                    channel.trySend(host to port)
+                }
+            }
+            val triedPorts = HashSet<Int>()
+            watcher.start()
+            try {
+                val deadline = System.currentTimeMillis() + passTimeoutMs
+                while (true) {
+                    val remainingMs = deadline - System.currentTimeMillis()
+                    if (remainingMs <= 0L) break
+                    val candidate = withTimeoutOrNull(remainingMs) { channel.receive() } ?: break
+                    val host = candidate.first
+                    val port = candidate.second
+                    if (!triedPorts.add(port)) continue
+                    _state.update { it.copy(connectHost = host, connectPort = port) }
+                    tryConnectHostCandidates(context, host, port, attempt)?.let { return it }
+                    resetManager()
+                    _state.update { it.copy(connectPort = -1) }
+                }
+            } finally {
+                watcher.stop()
+                channel.close()
             }
 
-            if (port > 0) {
-                val candidates = listOfNotNull(
-                    "127.0.0.1",
-                    host.takeIf { it.isNotBlank() && it != "127.0.0.1" },
-                )
-                for (targetHost in candidates) {
-                    val ok = runCatching {
-                        if (!mgr.isConnected) {
-                            runCatching { mgr.disconnect() }
-                        }
-                        mgr.connect(targetHost, port)
-                    }.onFailure { e ->
-                        Diagnostics.warn("adb", "Kết nối ADB $targetHost:$port (lần ${attempt + 1}) lỗi: ${e.message}")
-                    }.getOrDefault(false)
-                    if (ok && runCatching { mgr.isConnected }.getOrDefault(false)) {
-                        return true
-                    }
-                }
-                // Cổng này không kết nối được -> xóa cache để lượt sau chỉ dùng cổng mDNS mới.
+            if (attempt == 0 && triedPorts.isEmpty() && !forceReconnect && _state.value.connectPort > 0) {
+                val cachedHost = _state.value.connectHost
+                val cachedPort = _state.value.connectPort
+                tryConnectHostCandidates(context, cachedHost, cachedPort, attempt)?.let { return it }
+                resetManager()
                 _state.update { it.copy(connectPort = -1) }
             }
 
             if (attempt == 0) {
-                delay(300)
+                delay(400)
             }
         }
-        return false
+        return null
+    }
+
+    private fun tryConnectHostCandidates(
+        context: Context,
+        host: String,
+        port: Int,
+        attempt: Int,
+    ): AbsAdbConnectionManager? {
+        val candidates = listOfNotNull(
+            "127.0.0.1",
+            host.takeIf { it.isNotBlank() && it != "127.0.0.1" },
+        )
+        for (targetHost in candidates) {
+            val mgr = getManager(context)
+            val ok = runCatching {
+                if (!mgr.isConnected) {
+                    runCatching { mgr.disconnect() }
+                }
+                mgr.connect(targetHost, port)
+            }.onFailure { e ->
+                Diagnostics.warn("adb", "Kết nối ADB $targetHost:$port (lần ${attempt + 1}) lỗi: ${e.message}")
+            }.getOrDefault(false)
+            if (ok && runCatching { mgr.isConnected }.getOrDefault(false)) {
+                return mgr
+            }
+        }
+        return null
     }
 
     private suspend fun execDirectOnAdb(
@@ -987,7 +1035,13 @@ internal class LocalAdbMdns(
     private val onResolved: (host: String, port: Int) -> Unit,
 ) {
     private val nsdManager: NsdManager? = context.getSystemService(NsdManager::class.java)
+    private val wifiManager: WifiManager? =
+        context.applicationContext.getSystemService(WifiManager::class.java)
     private val running = AtomicBoolean(false)
+    private val activeInfoCallbacks = CopyOnWriteArrayList<NsdManager.ServiceInfoCallback>()
+
+    @Volatile
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     private val discoveryListener = object : NsdManager.DiscoveryListener {
         override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {
@@ -1007,7 +1061,10 @@ internal class LocalAdbMdns(
         }
 
         override fun onServiceFound(serviceInfo: NsdServiceInfo?) {
-            if (serviceInfo != null) {
+            if (serviceInfo == null || !running.get()) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                registerServiceInfoCallbackV34(serviceInfo)
+            } else {
                 resolveServiceWithRetry(serviceInfo, 0)
             }
         }
@@ -1021,17 +1078,83 @@ internal class LocalAdbMdns(
         val mgr = nsdManager ?: return
         if (running.getAndSet(true)) return
         runCatching {
+            val lock = multicastLock ?: wifiManager?.createMulticastLock("akb_local_adb_mdns")?.apply {
+                setReferenceCounted(false)
+            }.also { multicastLock = it }
+            if (lock?.isHeld == false) lock.acquire()
+        }
+        runCatching {
             mgr.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
         }.onFailure {
             running.set(false)
+            runCatching {
+                multicastLock?.let { if (it.isHeld) it.release() }
+            }
         }
     }
 
     fun stop() {
-        val mgr = nsdManager ?: return
-        if (!running.getAndSet(false)) return
+        val wasRunning = running.getAndSet(false)
+        val mgr = nsdManager
+        if (wasRunning && mgr != null) {
+            runCatching {
+                mgr.stopServiceDiscovery(discoveryListener)
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && mgr != null) {
+            for (cb in activeInfoCallbacks) {
+                runCatching { mgr.unregisterServiceInfoCallback(cb) }
+            }
+            activeInfoCallbacks.clear()
+        }
         runCatching {
-            mgr.stopServiceDiscovery(discoveryListener)
+            multicastLock?.let {
+                if (it.isHeld) it.release()
+            }
+        }
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun registerServiceInfoCallbackV34(serviceInfo: NsdServiceInfo) {
+        val mgr = nsdManager ?: return
+        if (!running.get()) return
+        val cb = object : NsdManager.ServiceInfoCallback {
+            override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                activeInfoCallbacks.remove(this)
+            }
+
+            override fun onServiceUpdated(resolvedInfo: NsdServiceInfo) {
+                if (!running.get()) return
+                val port = resolvedInfo.port
+                if (port <= 0) return
+                val addrs = resolvedInfo.hostAddresses
+                    .mapNotNull { addr ->
+                        val raw = addr.hostAddress?.substringBefore('%')?.trim().orEmpty()
+                        if (raw.isEmpty()) null else (addr is Inet4Address) to raw
+                    }
+                val localAddrs = addrs.filter { (_, raw) ->
+                    BuiltInWirelessAdb.isLocalAddress(context, raw)
+                }
+                if (addrs.isNotEmpty() && localAddrs.isEmpty()) return
+                val bestHost = localAddrs.firstOrNull { it.first }?.second
+                    ?: localAddrs.firstOrNull()?.second
+                    ?: "127.0.0.1"
+                onResolved(bestHost, port)
+            }
+
+            override fun onServiceLost() {
+                onLost?.invoke()
+            }
+
+            override fun onServiceInfoCallbackUnregistered() {
+                activeInfoCallbacks.remove(this)
+            }
+        }
+        activeInfoCallbacks.add(cb)
+        runCatching {
+            mgr.registerServiceInfoCallback(serviceInfo, { r -> r.run() }, cb)
+        }.onFailure {
+            activeInfoCallbacks.remove(cb)
         }
     }
 

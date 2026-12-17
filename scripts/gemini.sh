@@ -77,7 +77,7 @@ while true; do
   case "$line" in
     *"Focus leaving"*) continue ;;
     *CopilotPanelWindow*)
-      input keyevent 4
+      timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*CopilotPanelWindow' && input keyevent 4
       d=0
       while [ $d -lt 5 ]; do
         if ! timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*CopilotPanelWindow'; then break; fi
@@ -105,8 +105,9 @@ while true; do
       _kb=0; _kc=0
       while [ $_kc -lt 10 ]; do
         sleep 0.08
+        if ! timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*FloatyActivity'; then break; fi
         if timeout 1 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'; then
-          input keyevent 4; _kb=1; break
+          timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*FloatyActivity' && input keyevent 4; _kb=1; break
         fi
         _kc=$((_kc + 1))
       done
@@ -117,11 +118,11 @@ while true; do
         timeout 2 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*FloatyActivity' && timeout 2 input tap $MX $MY
       fi
       sleep 0.35
-      if timeout 2 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'; then
-        input keyevent 4; sleep 0.3
+      if timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*FloatyActivity' && timeout 2 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'; then
+        timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*FloatyActivity' && input keyevent 4; sleep 0.3
         calibrate_mic
         timeout 2 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*FloatyActivity' && timeout 2 input tap $MX $MY
-        sleep 0.25; timeout 2 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true' && input keyevent 4
+        sleep 0.25; timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*FloatyActivity' && timeout 2 dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true' && timeout 1 dumpsys window displays 2>/dev/null | grep -q 'mCurrentFocus=.*FloatyActivity' && input keyevent 4
       fi
       break
     fi

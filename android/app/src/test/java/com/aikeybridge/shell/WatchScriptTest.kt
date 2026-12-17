@@ -410,6 +410,9 @@ class WatchScriptTest {
         assertTrue(screenOnly.contains("while [ \$_kc -lt 10 ]; do"))
         assertTrue(screenOnly.contains("sleep 0.08"))
         assertTrue(screenOnly.contains("sleep 0.25"))
+        // Không bao giờ bắn Back mù khi CopilotPanelWindow hoặc FloatyActivity không còn focus
+        assertTrue(screenOnly.contains("grep -q 'mCurrentFocus=.*CopilotPanelWindow' && input keyevent 4"))
+        assertTrue(screenOnly.contains("grep -q 'mCurrentFocus=.*FloatyActivity' && input keyevent 4"))
 
         // Bug #17: GEMINI_VOICE ưu tiên broadcast ACTION_LAUNCH_GEMINI khi app sống và không tap ngược Micro
         val mic = com.aikeybridge.model.OverlayMic("FloatyActivity", 0.686f, 0.940f, "com.google.android.googlequicksearchbox")
@@ -424,5 +427,25 @@ class WatchScriptTest {
         assertTrue(voiceMode.contains(BuiltInWirelessAdb.ACTION_LAUNCH_GEMINI))
         assertTrue(voiceMode.contains("_used_assist_bc=1"))
         assertTrue(voiceMode.contains("if [ \"\$_already_open\" != \"1\" ]; then if pidof com.aikeybridge"))
+    }
+
+    @Test
+    fun lockScreenFiltersShortPowerPressAndUsesKeyeventForGeminiVoice() {
+        val mic = com.aikeybridge.model.OverlayMic("FloatyActivity", 0.686f, 0.940f, "com.google.android.googlequicksearchbox")
+        val script = WatchScript.content(
+            watch = watch,
+            keyevent = 219,
+            eventLog = log,
+            mic = mic,
+            voiceAction = ActionMode.GEMINI_VOICE,
+            buttonAction = ActionMode.GOOGLE_CTS,
+        )
+
+        assertTrue(script.contains("intercept_power.*ACTION_DOWN"))
+        assertTrue(script.contains("-ge 450"))
+        assertTrue(script.contains("ACTION_UP,0,"))
+        assertTrue(script.contains("isKeyguardShowing=true"))
+        assertTrue(script.contains(BuiltInWirelessAdb.ACTION_LAUNCH_CTS))
+        assertTrue(script.contains("GOOGLE_CTS"))
     }
 }

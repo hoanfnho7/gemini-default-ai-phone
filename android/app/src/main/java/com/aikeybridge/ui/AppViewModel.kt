@@ -251,12 +251,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun checkScript() {
         refreshPermissions()
+        if (_script.value.busy || checkScriptJob?.isActive == true) return
         if (!_permissions.value.shizukuGranted) {
             // Không có Shizuku/Engine thì không xem được tiến trình: dựa vào nhịp sống script tự ghi (đã lọc cgroup adbd).
             _script.update { it.copy(running = scriptAlive(), pid = "", detachedFromAdbd = null) }
             return
         }
-        viewModelScope.launch {
+        checkScriptJob = viewModelScope.launch {
             val result = shell.exec(WatchScript.statusCommand())
             if (!result.ok) {
                 val aliveDaemon = EngineBinderProvider.probeDaemonAlive(app, timeoutMs = 1_200L)
@@ -296,99 +297,108 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         vivoQueryJob?.cancel()
         EngineBinderProvider.ensureSharedFilesOwnedByApp(app)
+        _script.update { it.copy(busy = true) }
         viewModelScope.launch {
-            scriptMutex.withLock {
-                _script.update { it.copy(busy = true) }
-                refreshPermissions()
-                if (!_permissions.value.shizukuGranted) {
+            try {
+                scriptMutex.withLock {
+                    refreshPermissions()
                     val backend = settingsRepository.state.value.shellBackend
                     if (backend == ShellBackend.SHIZUKU) {
-                        _script.update { it.copy(busy = false) }
-                        connectOrOpenShizuku()
-                        return@withLock
-                    }
-                    val connected = BuiltInWirelessAdb.connectAndBootstrapDaemon(app)
-                    refreshPermissions()
-                    if (!connected && !_permissions.value.shizukuGranted) {
-                        _script.update { it.copy(busy = false) }
-                        _message.value = "Chưa kết nối được Engine hoặc Shizuku. Hãy ghép nối 6 số Gỡ lỗi không dây hoặc bật ứng dụng Shizuku."
-                        return@withLock
-                    }
-                }
-                // Đảm bảo EngineDaemonMain (UID 2000) đã chạy trong RAM và cập nhật lên bản mới nhất
-                shell.exec(EngineDaemonMain.bootstrapCommand(app))
-                val active = source.current()
-                ensureAppPrivileges(active.target.id)
-                if (autoLockDevMode) {
-                    // QUAN TRỌNG (OriginOS 6 / Android 16): phải tắt adb_enabled=0 & development_settings_enabled=0 TRƯỚC khi
-                    // khởi chạy akb-gemini.sh, vì tắt Gỡ lỗi USB có thể làm init restart adbd và giết sạch script vừa bật.
-                    lockDevModeAndKeepEngineAlive()
-                }
-                if (active.provisioning.isNotEmpty()) {
-                    _setup.value = SetupUiState.from(active.provisioning, active.restore).copy(running = true)
-                    Diagnostics.info("setup", "Tự chạy ${active.provisioning.size} lệnh kích hoạt trước khi bật script · ${active.flowLabel}.")
-                    val report = Provisioner(shell, active.provisioning, active.restore).runProvisioning { step, phase, detail ->
-                        _setup.update { state ->
-                            state.copy(
-                                steps = state.steps.map { item ->
-                                    if (item.id == step.id) item.copy(status = phase.toStatus(), message = detail) else item
-                                },
-                            )
+                        if (!_permissions.value.shizukuPermissionGranted) {
+                            connectOrOpenShizuku()
+                            return@withLock
+                        }
+                    } else if (!_permissions.value.shizukuGranted ||
+                        (!_permissions.value.shizukuPermissionGranted &&
+                            !EngineBinderProvider.probeDaemonAlive(app, timeoutMs = 1_500L))
+                    ) {
+                        val connected = BuiltInWirelessAdb.connectAndBootstrapDaemon(
+                            context = app,
+                            allowAutoEnableWifiAdb = true,
+                            forceReconnect = true,
+                        )
+                        refreshPermissions()
+                        if (!connected && !_permissions.value.shizukuGranted) {
+                            _message.value = "Chưa kết nối được Engine hoặc Shizuku. Hãy bật Gỡ lỗi không dây (hoặc tắt rồi bật lại trên mạng Wi-Fi mới) / mở Shizuku."
+                            return@withLock
                         }
                     }
-                    _setup.update { it.copy(running = false, provisioningReport = report) }
-                    if (report.passed > 0) settingsRepository.setProvisionedFingerprint(device.fingerprint)
-                }
-                val latestContent = scriptContent() ?: content
-                val install = shell.exec(WatchScript.installCommand(latestContent))
-                if (!install.ok) {
-                    Diagnostics.error("script", "Ghi script lỗi: ${install.output}")
-                    _message.value = "Không ghi được script: ${install.output.ifBlank { "lệnh trả về ${install.exitCode}" }}"
-                    _script.update { it.copy(busy = false) }
-                    refreshPermissions()
-                    return@withLock
-                }
-                shell.exec(WatchScript.stopCommand())
-                shell.exec(WatchScript.startCommand())
-                delay(700)
-                val status = shell.exec(WatchScript.statusCommand())
-                val running = status.stdout.isNotBlank()
-                if (running) {
-                    scriptUpdatedThisProcess = true
-                    settingsRepository.setScriptStartedAt(System.currentTimeMillis())
-                    WifiAutoReconnectJob.resetAttemptGuard(app)
-                    WifiAutoReconnectJob.ensureScheduled(app)
-                }
-                val pid = status.stdout.trim().lineSequence().firstOrNull()?.trim()?.substringBefore(' ').orEmpty()
-                val detached = if (running && pid.isNotEmpty()) logScriptCgroup(pid) else null
+                    // Đảm bảo EngineDaemonMain (UID 2000) đã chạy trong RAM và cập nhật lên bản mới nhất
+                    shell.exec(EngineDaemonMain.bootstrapCommand(app))
+                    val active = source.current()
+                    ensureAppPrivileges(active.target.id)
+                    if (autoLockDevMode) {
+                        // QUAN TRỌNG (OriginOS 6 / Android 16): phải tắt adb_enabled=0 & development_settings_enabled=0 TRƯỚC khi
+                        // khởi chạy akb-gemini.sh, vì tắt Gỡ lỗi USB có thể làm init restart adbd và giết sạch script vừa bật.
+                        lockDevModeAndKeepEngineAlive()
+                    }
+                    if (active.provisioning.isNotEmpty()) {
+                        _setup.value = SetupUiState.from(active.provisioning, active.restore).copy(running = true)
+                        Diagnostics.info("setup", "Tự chạy ${active.provisioning.size} lệnh kích hoạt trước khi bật script · ${active.flowLabel}.")
+                        val report = Provisioner(shell, active.provisioning, active.restore).runProvisioning { step, phase, detail ->
+                            _setup.update { state ->
+                                state.copy(
+                                    steps = state.steps.map { item ->
+                                        if (item.id == step.id) item.copy(status = phase.toStatus(), message = detail) else item
+                                    },
+                                )
+                            }
+                        }
+                        _setup.update { it.copy(running = false, provisioningReport = report) }
+                        if (report.passed > 0) settingsRepository.setProvisionedFingerprint(device.fingerprint)
+                    }
+                    val latestContent = scriptContent() ?: content
+                    val install = shell.exec(WatchScript.installCommand(latestContent))
+                    if (!install.ok) {
+                        Diagnostics.error("script", "Ghi script lỗi: ${install.output}")
+                        _message.value = "Không ghi được script: ${install.output.ifBlank { "lệnh trả về ${install.exitCode}" }}"
+                        refreshPermissions()
+                        return@withLock
+                    }
+                    shell.exec(WatchScript.stopCommand())
+                    shell.exec(WatchScript.startCommand())
+                    delay(700)
+                    val status = shell.exec(WatchScript.statusCommand())
+                    val running = status.stdout.isNotBlank()
+                    if (running) {
+                        scriptUpdatedThisProcess = true
+                        settingsRepository.setScriptStartedAt(System.currentTimeMillis())
+                        WifiAutoReconnectJob.resetAttemptGuard(app)
+                        WifiAutoReconnectJob.ensureScheduled(app)
+                    }
+                    val pid = status.stdout.trim().lineSequence().firstOrNull()?.trim()?.substringBefore(' ').orEmpty()
+                    val detached = if (running && pid.isNotEmpty()) logScriptCgroup(pid) else null
 
-                _script.value = ScriptStatus(
-                    running = running,
-                    busy = false,
-                    pid = pid,
-                    detachedFromAdbd = detached,
-                )
-                refreshPermissions()
-                Diagnostics.log(
-                    if (running) Diagnostics.Level.SUCCESS else Diagnostics.Level.ERROR,
-                    "script",
-                    if (running) "Script nền đang chạy (${WatchScript.PATH})." else "Script nền không chạy được.",
-                )
-                val fullyBankSafe = !_permissions.value.devOptionsEnabled &&
-                    !_permissions.value.adbEnabled &&
-                    !_permissions.value.adbWifiEnabled
-                _message.value = when {
-                    running && autoLockDevMode && fullyBankSafe ->
-                        "Đã tắt sạch cả 3 khóa Gỡ lỗi & bật Script nền ổn định! An toàn 100% VNeID & Ngân hàng."
-                    running && autoLockDevMode ->
-                        "Đã tắt USB & Tùy chọn nhà phát triển, Script đang chạy. (Gỡ lỗi Wi-Fi vẫn giữ để nuôi Script — nếu vào VNeID hãy bấm Chế độ VNeID)."
-                    running ->
-                        "Script nền đang chạy ổn định."
-                    autoLockDevMode ->
-                        "Đã tắt Gỡ lỗi nhưng không giữ được Script (cần Gỡ lỗi không dây đang bật trên Wi-Fi)."
-                    else ->
-                        "Script không chạy được — xem Nhật ký."
+                    _script.value = ScriptStatus(
+                        running = running,
+                        busy = false,
+                        pid = pid,
+                        detachedFromAdbd = detached,
+                    )
+                    refreshPermissions()
+                    Diagnostics.log(
+                        if (running) Diagnostics.Level.SUCCESS else Diagnostics.Level.ERROR,
+                        "script",
+                        if (running) "Script nền đang chạy (${WatchScript.PATH})." else "Script nền không chạy được.",
+                    )
+                    val fullyBankSafe = !_permissions.value.devOptionsEnabled &&
+                        !_permissions.value.adbEnabled &&
+                        !_permissions.value.adbWifiEnabled
+                    _message.value = when {
+                        running && autoLockDevMode && fullyBankSafe ->
+                            "Đã tắt sạch cả 3 khóa Gỡ lỗi & bật Script nền ổn định! An toàn 100% VNeID & Ngân hàng."
+                        running && autoLockDevMode ->
+                            "Đã tắt USB & Tùy chọn nhà phát triển, Script đang chạy. (Gỡ lỗi Wi-Fi vẫn giữ để nuôi Script — nếu vào VNeID hãy bấm Chế độ VNeID)."
+                        running ->
+                            "Script nền đang chạy ổn định."
+                        autoLockDevMode ->
+                            "Đã tắt Gỡ lỗi nhưng không giữ được Script (cần Gỡ lỗi không dây đang bật trên Wi-Fi)."
+                        else ->
+                            "Script không chạy được — xem Nhật ký."
+                    }
                 }
+            } finally {
+                _script.update { it.copy(busy = false) }
             }
         }
     }
@@ -518,7 +528,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Kết nối Engine nội bộ qua Gỡ lỗi không dây (hoặc đánh thức daemon sẵn có trong RAM). */
     fun connectBuiltInEngine() {
-        if (BuiltInWirelessAdb.state.value.connecting) {
+        if (BuiltInWirelessAdb.state.value.connecting || _script.value.busy) {
             _message.value = "Đang kết nối Gỡ lỗi không dây, vui lòng đợi vài giây…"
             return
         }
@@ -526,18 +536,36 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             settingsRepository.setShellBackend(ShellBackend.AUTO)
         }
         viewModelScope.launch {
-            EngineBinderProvider.requestDaemonReconnect(app)
-            delay(180)
-            if (EngineBinderProvider.isAlive(app)) {
-                shell.exec(EngineDaemonMain.bootstrapCommand(app))
-                if (_script.value.running != true) ensureWatchScriptStartedQuietly()
+            if (EngineBinderProvider.isAlive(app) &&
+                EngineBinderProvider.probeDaemonAlive(app, timeoutMs = 1_200L)
+            ) {
+                scriptMutex.withLock {
+                    _script.update { it.copy(busy = true) }
+                    try {
+                        shell.exec(EngineDaemonMain.bootstrapCommand(app))
+                        if (_script.value.running != true) ensureWatchScriptStartedQuietly()
+                    } finally {
+                        _script.update { it.copy(busy = false) }
+                    }
+                }
                 refreshPermissions()
                 _message.value = "Đã kết nối Engine nội bộ (UID 2000) trong RAM!"
                 return@launch
             }
-            val ok = BuiltInWirelessAdb.connectAndBootstrapDaemon(app, allowAutoEnableWifiAdb = true)
+            val ok = BuiltInWirelessAdb.connectAndBootstrapDaemon(
+                context = app,
+                allowAutoEnableWifiAdb = true,
+                forceReconnect = true,
+            )
             if (ok && _script.value.running != true) {
-                ensureWatchScriptStartedQuietly()
+                scriptMutex.withLock {
+                    _script.update { it.copy(busy = true) }
+                    try {
+                        ensureWatchScriptStartedQuietly()
+                    } finally {
+                        _script.update { it.copy(busy = false) }
+                    }
+                }
             }
             refreshPermissions()
             if (ok) {
@@ -733,6 +761,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
     private val scriptMutex: Mutex get() = WatchScript.lifecycleMutex
+    private var checkScriptJob: Job? = null
     private var logSnifferJob: Job? = null
     private var vivoQueryJob: Job? = null
     private val vivoQueryRunning = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -848,6 +877,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         ) {
             viewModelScope.launch {
                 try {
+                    if (!snap.shizukuPermissionGranted &&
+                        !EngineBinderProvider.probeDaemonAlive(app, timeoutMs = 1_200L)
+                    ) {
+                        refreshPermissions()
+                        return@launch
+                    }
                     scriptMutex.withLock {
                         if (scriptManuallyStopped || settingsRepository.state.value.usageMode != UsageMode.SCRIPT) {
                             return@withLock

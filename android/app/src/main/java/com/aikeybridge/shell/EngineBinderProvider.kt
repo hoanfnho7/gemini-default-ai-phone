@@ -85,6 +85,7 @@ class EngineBinderProvider : ContentProvider() {
         const val PID_FILE = "engine-daemon.pid"
         const val IPC_DIR = "ipc"
         private const val ALIVE_MAX_AGE_MS = 45_000L
+        private const val DAEMON_PICKUP_TIMEOUT_MS = 4_500L
 
         private val clientToken = Binder()
         private val listeners = CopyOnWriteArraySet<() -> Unit>()
@@ -236,8 +237,13 @@ class EngineBinderProvider : ContentProvider() {
                     reqFile.writeText(command, Charsets.UTF_8)
                     tmpFile.delete()
                 }
-                val deadline = System.currentTimeMillis() + timeoutMs
+                val startedAt = System.currentTimeMillis()
+                val deadline = startedAt + timeoutMs
+                var pickedUp = false
                 while (System.currentTimeMillis() < deadline) {
+                    if (!pickedUp && reqFile.length() == 0L) {
+                        pickedUp = true
+                    }
                     if (rcFile.length() > 0L) {
                         val code = runCatching { rcFile.readText().trim().toIntOrNull() }.getOrNull()
                         if (code != null) {
@@ -246,7 +252,16 @@ class EngineBinderProvider : ContentProvider() {
                             return@withContext ShellResult(code, out, err)
                         }
                     }
+                    if (!pickedUp && (System.currentTimeMillis() - startedAt) >= DAEMON_PICKUP_TIMEOUT_MS) {
+                        runCatching { File(dir, ALIVE_FILE).delete() }
+                        notifyListeners()
+                        return@withContext null
+                    }
                     delay(25)
+                }
+                if (!pickedUp && reqFile.length() > 0L) {
+                    runCatching { File(dir, ALIVE_FILE).delete() }
+                    notifyListeners()
                 }
                 ShellResult(-1, "", "Lệnh quá thời gian (${timeoutMs / 1000}s).")
             } catch (_: Throwable) {

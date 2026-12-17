@@ -404,16 +404,13 @@ fun ScriptScreen(
                     !permissions.shizukuGranted && permissions.shizukuRunning -> "Cấp quyền Engine / Shizuku"
                     !permissions.shizukuGranted && canAutoConnectWireless -> "Kết nối Engine (Gỡ lỗi không dây)"
                     !permissions.shizukuGranted -> "Ghép nối Gỡ lỗi không dây (6 số)"
-                    status.running == true && devStillOn -> "Cập nhật Script & Tắt Gỡ lỗi"
                     status.running == true -> "Kích hoạt & Bật lại script"
-                    devStillOn -> "Kích hoạt, Bật Script & Tắt Gỡ lỗi"
                     else -> "Kích hoạt & Bật script nền"
                 }
                 val ctaAction: () -> Unit = when {
                     !permissions.shizukuGranted && preferShizuku -> onConnectShizuku
                     !permissions.shizukuGranted && (permissions.shizukuRunning || canAutoConnectWireless) -> onRequestShizuku
                     !permissions.shizukuGranted -> onStartWirelessPairing
-                    devStillOn -> onStartAndLock
                     else -> onStart
                 }
                 PrimaryCta(

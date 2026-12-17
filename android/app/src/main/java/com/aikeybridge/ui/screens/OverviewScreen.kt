@@ -288,17 +288,15 @@ fun OverviewScreen(
                     )
                 } else if (permissions.shizukuGranted) {
                     val primaryText = when {
-                        scriptStatus.busy -> "Đang kích hoạt & bật Script…"
-                        devStillOn && scriptOn -> "Cập nhật Script & Tắt Gỡ lỗi"
-                        devStillOn -> "Bật Script & Tự tắt Gỡ lỗi"
+                        scriptStatus.busy || wirelessAdb.connecting -> "Đang kích hoạt & bật Script…"
                         scriptOn -> "Cập nhật lại Script nền"
                         else -> "Kích hoạt & Bật Script nền"
                     }
                     PrimaryCta(
                         text = primaryText,
-                        onClick = if (devStillOn) onStartAndLock else onStartScript,
+                        onClick = onStartScript,
                         leadingIcon = R.drawable.lc_terminal,
-                        loading = scriptStatus.busy,
+                        loading = scriptStatus.busy || wirelessAdb.connecting,
                         modifier = Modifier.fillMaxWidth(),
                         height = 48.dp,
                         radius = 14.dp,

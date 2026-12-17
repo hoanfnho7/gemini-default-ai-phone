@@ -105,23 +105,32 @@ class ShizukuShell(private val context: Context) : ShellRunner {
             return null
         }
 
-        suspend fun tryEngine(): ShellResult? {
-            execViaEngineDaemon(command)?.let { res ->
-                if (res.exitCode >= 0) return res
-                lastError = res
-            }
-            EngineBinderProvider.requestDaemonReconnect(context)
-            repeat(12) {
-                delay(100)
-                if (EngineBinderProvider.isAlive(context)) {
-                    execViaEngineDaemon(command)?.let { res ->
-                        if (res.exitCode >= 0) return res
-                        lastError = res
-                    }
-                    return@repeat
+        suspend fun tryEngine(skipInitialExec: Boolean = false): ShellResult? {
+            if (!skipInitialExec && EngineBinderProvider.isAlive(context)) {
+                execViaEngineDaemon(command)?.let { res ->
+                    if (res.exitCode >= 0) return res
+                    lastError = res
                 }
             }
-            if (BuiltInWirelessAdb.connectAndBootstrapDaemon(context)) {
+            if (!skipInitialExec && !EngineBinderProvider.isAlive(context)) {
+                EngineBinderProvider.requestDaemonReconnect(context)
+                repeat(6) {
+                    delay(100)
+                    if (EngineBinderProvider.isAlive(context)) {
+                        execViaEngineDaemon(command)?.let { res ->
+                            if (res.exitCode >= 0) return res
+                            lastError = res
+                        }
+                        return@repeat
+                    }
+                }
+            }
+            if (BuiltInWirelessAdb.connectAndBootstrapDaemon(
+                    context = context,
+                    allowAutoEnableWifiAdb = false,
+                    forceReconnect = true,
+                )
+            ) {
                 execViaEngineDaemon(command)?.let { res ->
                     if (res.exitCode >= 0) return res
                     lastError = res
@@ -146,17 +155,19 @@ class ShizukuShell(private val context: Context) : ShellRunner {
             ShellBackend.AUTO -> {
                 // Nếu Engine nội bộ (akb-engine.sh thuần /system/bin/sh) đang sống thì ưu tiên chạy qua nó
                 // để không phải sinh tiến trình app_process (HasShellAppProc=true trên Vivo OriginOS).
+                var engineFailed = false
                 if (EngineBinderProvider.isAlive(context)) {
                     execViaEngineDaemon(command)?.let { res ->
                         if (res.exitCode >= 0) return@withContext res
                         lastError = res
                     }
+                    engineFailed = true
                 }
                 if (isShizukuReady()) {
                     tryShizuku()?.let { return@withContext it }
-                    tryEngine()?.let { return@withContext it }
+                    tryEngine(skipInitialExec = engineFailed)?.let { return@withContext it }
                 } else {
-                    tryEngine()?.let { return@withContext it }
+                    tryEngine(skipInitialExec = engineFailed)?.let { return@withContext it }
                     tryShizuku()?.let { return@withContext it }
                 }
             }
